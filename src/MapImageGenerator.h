@@ -40,6 +40,8 @@ enum MapGenBiomeID {
     COAST = 19,
     SNOWFIELD = 20,
     INNERROAD = 21,
+    HILL = 22,
+    DESERTHILL = 23,
 };
 
 struct MapGenParams {

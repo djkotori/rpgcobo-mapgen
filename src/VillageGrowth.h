@@ -586,6 +586,56 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
     return true;
 }
 
+inline void ExtendMainRoadsToEdge(MapPlan& plan) {
+    const int w=plan.width,d=plan.depth;
+    if ((plan.type!="town" && plan.type!="village") || w<2 || d<2 ||
+        plan.biomes.size()!=static_cast<std::size_t>(w)*d) return;
+    std::vector<unsigned char> protectedCells(plan.biomes.size(),0);
+    for (const auto& region:plan.regions) {
+        if (region.kind!="asset_plot" && region.kind!="asset_bridge" && region.kind!="asset_wall" &&
+            region.kind!="settlement_facility" && region.kind!="village_center" && region.kind!="village_open_space" &&
+            region.kind!="settlement_prop" && region.kind!="settlement_crop" &&
+            region.kind!="settlement_flower" && region.kind!="settlement_plant") continue;
+        for (int y=std::max(0,region.y0);y<=std::min(d-1,region.y1);++y)
+            for (int x=std::max(0,region.x0);x<=std::min(w-1,region.x1);++x)
+                protectedCells[y*w+x]=1;
+    }
+    for (const auto& marker:plan.markers)
+        if (marker.x>=0 && marker.x<w && marker.y>=0 && marker.y<d)
+            protectedCells[marker.y*w+marker.x]=1;
+    for (const auto& marker:plan.markers) {
+        if (marker.kind!="village_outbound_road") continue;
+        auto road=std::find_if(plan.regions.begin(),plan.regions.end(),[&](const auto& r) {
+            return r.kind=="village_main_road" && r.id==marker.id;
+        });
+        if (road==plan.regions.end() || road->width<=0 || road->width>std::min(w,d)) continue;
+        const int width=road->width;
+        for (const Point dir: {Point{0,-1},Point{1,0},Point{0,1},Point{-1,0}}) {
+            if (!((dir.x<0 && marker.x==1) || (dir.x>0 && marker.x+width==w-1) ||
+                  (dir.y<0 && marker.y==1) || (dir.y>0 && marker.y+width==d-1))) continue;
+            std::vector<std::pair<int,int>> cells;
+            for (int k=0;k<width;++k) {
+                const int x=dir.x<0?0:dir.x>0?w-1:marker.x+k;
+                const int y=dir.y<0?0:dir.y>0?d-1:marker.y+k;
+                if (x<0 || y<0 || x>=w || y>=d) {cells.clear();break;}
+                const int i=y*w+x, inside=(y-dir.y)*w+x-dir.x;
+                const auto edge=plan.biomes[i], adjacent=plan.biomes[inside];
+                if (protectedCells[i] || (edge!=PLAIN && edge!=DESERT && edge!=FOREST &&
+                    edge!=HILL && edge!=DESERTHILL && edge!=ROAD && edge!=TOWN_PAVEMENT) ||
+                    (adjacent!=ROAD && adjacent!=TOWN_PAVEMENT)) {cells.clear();break;}
+                cells.push_back({i,inside});
+            }
+            for (const auto& [i,inside]:cells) {
+                plan.biomes[i]=plan.biomes[inside];
+                if (plan.heightOffsets.size()==plan.biomes.size()) plan.heightOffsets[i]=0;
+                if (plan.shoreCuts.size()==plan.biomes.size()) plan.shoreCuts[i]=0;
+                road->x0=std::min(road->x0,i%w);road->x1=std::max(road->x1,i%w);
+                road->y0=std::min(road->y0,i/w);road->y1=std::max(road->y1,i/w);
+            }
+        }
+    }
+}
+
 inline bool Generate(MapPlan& plan,const MapGenParams& params,std::string& error) {
     const auto it=params.extra.find("candidateCount");
     const int count=it==params.extra.end()?6:std::clamp(static_cast<int>(it->second),1,12);

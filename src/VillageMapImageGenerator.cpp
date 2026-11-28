@@ -2,9 +2,11 @@
 
 #include "TownMapImageGenerator.h"
 #include "SettlementSite.h"
+#include "SettlementRelief.h"
 
 #include <utility>
 #include <algorithm>
+#include <cmath>
 
 VillageMapImageGenerator::VillageMapImageGenerator(MapGenParams params)
     : MapImageGenerator(std::move(params)) {}
@@ -40,6 +42,11 @@ bool VillageMapImageGenerator::Generate(MapPlan& outPlan, std::string& outError)
     outPlan.type = "village";
     outPlan.archetype = "village";
     outPlan.cityType = "village";
+    MapPlan hillPlan = outPlan;
+    ApplySettlementRelief(hillPlan, static_cast<int>(std::round(GetParam("terrainRelief", 2))));
+    ApplySettlementHillBiomes(hillPlan);
+    outPlan.biomes = std::move(hillPlan.biomes);
+    ConnectSettlementOasisGroves(outPlan);
     return true;
 }
 

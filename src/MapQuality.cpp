@@ -20,6 +20,7 @@ bool IsWalkable(const std::string& type, std::uint8_t biome) {
         return biome == PLAIN || biome == OPEN || biome == ROAD || biome == INNERROAD || biome == BRIDGE;
     }
     return biome == PLAIN || biome == DESERT || biome == FOREST || biome == ROAD || biome == BRIDGE ||
+        ((type == "town" || type == "village") && (biome == HILL || biome == DESERTHILL)) ||
         (type == "world" && (biome == COAST || biome == SNOWFIELD)) ||
         (type == "town" || type == "village" || type == "castle") &&
             (biome == TOWN_FLOOR || biome == TOWN_WOOD_FLOOR || biome == TOWN_STONE_FLOOR || biome == TOWN_FURNITURE ||
@@ -34,6 +35,7 @@ bool IsFloor(const std::string& type, std::uint8_t biome) {
         return biome == PLAIN || biome == OPEN;
     }
     return biome == PLAIN || biome == DESERT || biome == FOREST ||
+        ((type == "town" || type == "village") && (biome == HILL || biome == DESERTHILL)) ||
         (type == "world" && (biome == COAST || biome == SNOWFIELD)) ||
         (type == "town" || type == "village" || type == "castle") &&
             (biome == TOWN_FLOOR || biome == TOWN_WOOD_FLOOR || biome == TOWN_STONE_FLOOR || biome == TOWN_PAVEMENT ||

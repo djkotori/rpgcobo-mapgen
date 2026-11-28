@@ -296,6 +296,52 @@ std::pair<int, int> SettlementResourceAnchor(const MapPlan& plan, SettlementSite
     return best < 0 ? std::pair<int,int>{width/2,height/2} : std::pair<int,int>{best%width,best/width};
 }
 
+void ConnectSettlementOasisGroves(MapPlan& plan) {
+    if ((plan.type != "town" && plan.type != "village") || plan.settlementSite != "oasis") return;
+    const int width = plan.width, height = plan.depth;
+    if (width <= 0 || height <= 0 ||
+        plan.biomes.size() != static_cast<std::size_t>(width) * height) return;
+
+    std::vector<std::uint8_t> protectedCells(plan.biomes.size(), 0);
+    for (const auto& region : plan.regions) {
+        if (region.kind != "building" && region.kind != "market" && region.kind != "asset_plot" &&
+            region.kind != "asset_bridge" && region.kind != "asset_wall" && region.kind != "settlement_facility" &&
+            region.kind != "village_center" && region.kind != "village_open_space" &&
+            region.kind != "settlement_prop" && region.kind != "settlement_crop" &&
+            region.kind != "settlement_flower" && region.kind != "settlement_plant") continue;
+        for (int y = std::max(0, region.y0 - 2); y <= std::min(height - 1, region.y1 + 2); ++y)
+            for (int x = std::max(0, region.x0 - 2); x <= std::min(width - 1, region.x1 + 2); ++x)
+                protectedCells[y * width + x] = 1;
+    }
+    for (const auto& marker : plan.markers)
+        if (marker.x >= 0 && marker.x < width && marker.y >= 0 && marker.y < height)
+            protectedCells[marker.y * width + marker.x] = 1;
+
+    const auto original = plan.biomes;
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+        const int i = y * width + x;
+        if (original[i] != DESERT || protectedCells[i]) continue;
+        bool water = false, grove = false;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+            const int nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= width || ny >= height || (!dx && !dy)) continue;
+            const auto biome = original[ny * width + nx];
+            grove |= biome == TOWN_TREES;
+            if (!dx || !dy) water |= biome == LAKE || biome == RIVER || biome == TOWN_SEA;
+        }
+        if (!water || !grove) continue;
+        plan.biomes[i] = TOWN_TREES;
+        if (plan.settlementMask.size() == plan.biomes.size()) plan.settlementMask[i] = 0;
+        for (auto& region : plan.regions) {
+            if (region.kind != "landscape" || region.role != "retained_woodland") continue;
+            region.x0 = std::min(region.x0, x);
+            region.y0 = std::min(region.y0, y);
+            region.x1 = std::max(region.x1, x);
+            region.y1 = std::max(region.y1, y);
+        }
+    }
+}
+
 void PrepareSettlementSite(MapPlan& plan, std::vector<std::uint8_t>& footprint,
     std::vector<std::uint8_t>& structure, SettlementSite site, int rotation,
     std::uint8_t ground, bool village, bool extraRiver, bool extraPond,
@@ -542,7 +588,6 @@ void PrepareSettlementSite(MapPlan& plan, std::vector<std::uint8_t>& footprint,
             }
         }
     }
-
     // Historical clearing expands from a dry nucleus. Low terraces and fertile
     // corridors are cheap to settle; steep/wet/rocky sites resist expansion.
     const auto [coreU,coreV]=Rotate(.47,.49,rotation);

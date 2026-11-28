@@ -1,5 +1,5 @@
 #pragma once
-#include "MapPlan.h"
+#include "MapImageGenerator.h"
 #include <algorithm>
 #include <cmath>
 #include <queue>
@@ -86,7 +86,8 @@ inline void ApplySettlementRelief(MapPlan& plan, int amplitude) {
             b == 10 || b == 11 || b == 12 || b == 14 || b == 15) protect(i);
     }
     for (const auto& r : plan.regions) {
-        if (r.kind != "asset_plot" && r.kind != "asset_bridge" && r.kind != "asset_wall" && r.kind != "village_center" && r.kind != "village_open_space" && r.kind != "settlement_facility") continue;
+        const bool settlementBuilding = (plan.type == "town" || plan.type == "village") && (r.kind == "building" || r.kind == "market");
+        if (!settlementBuilding && r.kind != "asset_plot" && r.kind != "asset_bridge" && r.kind != "asset_wall" && r.kind != "village_center" && r.kind != "village_open_space" && r.kind != "settlement_facility") continue;
         for (int y = std::max(0, r.y0 - 2); y <= std::min(d - 1, r.y1 + 2); ++y)
             for (int x = std::max(0, r.x0 - 2); x <= std::min(w - 1, r.x1 + 2); ++x)
                 protect(y * w + x);
@@ -110,4 +111,23 @@ inline void ApplySettlementRelief(MapPlan& plan, int amplitude) {
                                         std::max(0, (distance[i] - 2) / 4));
     }
     plan.terrainHistory.push_back({"broad_uplift_and_settlement_grading", n});
+}
+
+inline void ApplySettlementHillBiomes(MapPlan& plan) {
+    if ((plan.type != "town" && plan.type != "village") || plan.heightOffsets.size() != plan.biomes.size()) return;
+    const bool arid = plan.environment == "arid" ||
+        (plan.environment.empty() && plan.settlementSite == "oasis");
+    std::vector<unsigned char> park(plan.biomes.size(), 0);
+    for (const auto& r : plan.regions) {
+        if (r.kind != "park") continue;
+        for (int y = std::max(0, r.y0); y <= std::min(plan.depth - 1, r.y1); ++y)
+            for (int x = std::max(0, r.x0); x <= std::min(plan.width - 1, r.x1); ++x)
+                park[y * plan.width + x] = 1;
+    }
+    for (std::size_t i = 0; i < plan.biomes.size(); ++i) {
+        const auto biome = plan.biomes[i];
+        if (!park[i] && plan.heightOffsets[i] > 0 &&
+            (biome == PLAIN || biome == DESERT || biome == FOREST))
+            plan.biomes[i] = static_cast<std::uint8_t>(arid ? DESERTHILL : HILL);
+    }
 }

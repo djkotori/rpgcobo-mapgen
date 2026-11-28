@@ -1,6 +1,5 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
-cd %~dp0\..\src
 
 set SCRIPT_DIR=.
 if "%SCRIPT_DIR:~-1%"=="\" set SCRIPT_DIR=%SCRIPT_DIR:~0,-1%
@@ -12,8 +11,8 @@ if not exist "%EXE%" (
     exit /b 1
 )
 
-set WIDTH=256
-set DEPTH=256
+set WIDTH=128
+set DEPTH=128
 set SCALE=1.0
 set SEA_LEVEL=0.48
 set RIDGE_STRENGTH=0.55
@@ -33,7 +32,7 @@ echo Output : %OUT_DIR%
 set FAIL=0
 for /L %%I in (1,1,30) do (
     set /a SEED=!BASE_SEED! + %%I * 7919
-    "%EXE%" -type world -w %WIDTH% -d %DEPTH% -seed !SEED! -p scale=%SCALE% -p seaLevel=%SEA_LEVEL% -p ridgeStrength=%RIDGE_STRENGTH% -dir "%OUT_DIR%" -out %%I --png >nul
+    "%EXE%" -type town -w %WIDTH% -d %DEPTH% -seed !SEED! -p scale=%SCALE% -p seaLevel=%SEA_LEVEL% -p ridgeStrength=%RIDGE_STRENGTH% -p complexity=2 -dir "%OUT_DIR%" -out %%I --png >nul
     if errorlevel 1 (
         set /a FAIL+=1
         echo [%%I/30] FAILED  seed=!SEED!

@@ -28,3 +28,5 @@ void PrepareSettlementSite(MapPlan& plan, std::vector<std::uint8_t>& footprint,
 
 // Dry frontage near the actual resource geometry, avoiding existing structures.
 std::pair<int, int> SettlementResourceAnchor(const MapPlan& plan, SettlementSite site);
+
+void ConnectSettlementOasisGroves(MapPlan& plan);

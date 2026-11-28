@@ -12,6 +12,7 @@
 #include "AssetFoundation.h"
 #include "SettlementRelief.h"
 #include "SettlementDecoration.h"
+#include "SettlementSite.h"
 #include "CastleMarks.h"
 
 #include <algorithm>
@@ -519,17 +520,21 @@ bool WritePlanFile(const std::filesystem::path& path, const MapPlan& plan, const
         if (i % static_cast<std::size_t>(std::max(1, plan.width)) == 0) ofs << "\n    ";
         ofs << static_cast<int>(plan.biomes[i]);
     }
-    ofs << "\n  ],\n  \"heightOffsets\": [";
-    for (std::size_t i = 0; i < plan.heightOffsets.size(); ++i) {
-        if (i) ofs << ',';
-        ofs << plan.heightOffsets[i];
+    ofs << "\n  ],\n";
+    if (plan.type != "town") {
+        ofs << "  \"heightOffsets\": [";
+        for (std::size_t i = 0; i < plan.heightOffsets.size(); ++i) {
+            if (i) ofs << ',';
+            ofs << plan.heightOffsets[i];
+        }
+        ofs << "],\n  \"shoreCuts\": [";
+        for (std::size_t i = 0; i < plan.shoreCuts.size(); ++i) {
+            if (i) ofs << ',';
+            ofs << plan.shoreCuts[i];
+        }
+        ofs << "],\n";
     }
-    ofs << "],\n  \"shoreCuts\": [";
-    for (std::size_t i = 0; i < plan.shoreCuts.size(); ++i) {
-        if (i) ofs << ',';
-        ofs << plan.shoreCuts[i];
-    }
-    ofs << "],\n  \"settlementMask\": [";
+    ofs << "  \"settlementMask\": [";
     for (std::size_t i = 0; i < plan.settlementMask.size(); ++i) {
         if (i != 0) ofs << ',';
         if (i % static_cast<std::size_t>(std::max(1, plan.width)) == 0) ofs << "\n    ";
@@ -742,6 +747,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     plan.type = opt.type;
+    if (!foundation && plan.type == "town" && plan.heightOffsets.empty()) {
+        ApplySettlementRelief(plan, static_cast<int>(std::round(params.extra.count("terrainRelief") ? params.extra.at("terrainRelief") : 2)));
+        ApplySettlementHillBiomes(plan);
+        ConnectSettlementOasisGroves(plan);
+    }
     if (foundation && opt.type!="castle" && !BuildAssetFoundation(plan, params, error)) {
         std::cerr << "Foundation generation failed: " << error << '\n';
         return 2;
@@ -751,6 +761,9 @@ int main(int argc, char** argv) {
     if (foundation && (plan.type == "village" || plan.type == "town")) ApplySettlementShore(plan);
     if (foundation && (plan.type == "village" || plan.type == "town"))
         ApplySettlementDecoration(plan, params.extra.count("countryWealth") ? params.extra.at("countryWealth") : 1.0, params);
+    if (foundation && (plan.type == "town" || plan.type == "village")) ApplySettlementHillBiomes(plan);
+    if (foundation && (plan.type == "town" || plan.type == "village")) ConnectSettlementOasisGroves(plan);
+    if (foundation && (plan.type == "town" || plan.type == "village")) village_growth::ExtendMainRoadsToEdge(plan);
     const MapQualityMetrics quality = foundation && opt.type != "castle" ? EvaluateAssetFoundation(plan) : EvaluateMapQuality(plan);
     PrintQuality(quality);
 

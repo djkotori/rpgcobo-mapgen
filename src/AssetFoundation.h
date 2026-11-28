@@ -254,7 +254,7 @@ inline MapQualityMetrics EvaluateAssetFoundation(const MapPlan& plan) {
     for (auto b:plan.biomes) {
         if (b==ROAD || b==BRIDGE || b==TOWN_PAVEMENT) ++result.roadCells;
         if (b==RIVER || b==LAKE || b==TOWN_SEA) ++result.waterCells;
-        if (b==PLAIN || b==DESERT || b==FOREST || b==ROAD || b==BRIDGE || b==TOWN_PAVEMENT || b==TOWN_WOOD_FLOOR || b==TOWN_STONE_FLOOR)
+        if (b==PLAIN || b==DESERT || b==FOREST || ((plan.type=="town" || plan.type=="village") && (b==HILL || b==DESERTHILL)) || b==ROAD || b==BRIDGE || b==TOWN_PAVEMENT || b==TOWN_WOOD_FLOOR || b==TOWN_STONE_FLOOR)
             ++result.walkableCells;
     }
     result.walkableRatio=static_cast<double>(result.walkableCells)/result.totalCells;

@@ -3,6 +3,7 @@
 #include "MapQuality.h"
 #include "TownPaving.h"
 #include "SettlementSite.h"
+#include "SettlementRelief.h"
 
 #include <algorithm>
 #include <array>
@@ -622,6 +623,8 @@ MapGenColor TownMapImageGenerator::SettlementBiomeColor(std::uint8_t biome) {
         case PLAIN:      return {104, 146, 86};
         case DESERT:     return {196, 168, 103};
         case FOREST:     return {54, 122, 65};
+        case HILL:       return {151, 139, 85};
+        case DESERTHILL: return {173, 135, 72};
         case MOUNTAIN:   return {124, 90, 67};
         case EXMOUNTAIN: return {77, 54, 49};
         case ROAD:       return {154, 116, 76};
@@ -1743,5 +1746,10 @@ bool TownMapImageGenerator::Generate(MapPlan& outPlan, std::string& outError) {
         return false;
     }
     outPlan = std::move(best.plan);
+    if (!villageLayout) {
+        ApplySettlementRelief(outPlan, static_cast<int>(std::round(GetParam("terrainRelief", 2))));
+        ApplySettlementHillBiomes(outPlan);
+        ConnectSettlementOasisGroves(outPlan);
+    }
     return true;
 }
