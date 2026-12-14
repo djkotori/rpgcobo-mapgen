@@ -123,8 +123,14 @@ int main(){try {
     auto impossible=Parameters(0,4);impossible.width=impossible.depth=64;impossible.extra["assetRoadWidth"]=6;
     MapPlan invalid;std::string reason;VillageMapImageGenerator impossibleGenerator(impossible);
     Require(impossibleGenerator.Generate(invalid,reason),"terrain failed before capacity check");
-    Require(!BuildAssetFoundation(invalid,impossible,reason),"impossible road widths silently reduced");
+    // A request that cannot fit is relaxed rather than rejected, but the road
+    // widths stay as asked and the plan says it was relaxed.
+    Require(BuildAssetFoundation(invalid,impossible,reason),reason);
+    Require(invalid.selectionReason.find("_relaxed")!=std::string::npos,"A relaxed plan is not marked");
+    for(const auto&r:invalid.regions)if(r.kind=="village_main_road"||r.kind=="village_middle_road")
+        Require(r.width==(r.kind=="village_main_road"?24:12),"impossible road widths silently reduced");
     auto unknown=Parameters(0,3);unknown.extra["assetCount"]=0;
+    Require(impossibleGenerator.Generate(invalid,reason),reason);
     Require(!village_growth::Generate(invalid,unknown,reason),"missing entrance metadata was guessed");
     {
         auto sideways=Parameters(0,0);sideways.extra["assetCount"]=1;

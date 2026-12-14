@@ -153,18 +153,22 @@ inline void BendLanes(MapPlan& plan,std::vector<int>& rank,std::vector<int>& roa
     }
 }
 
-inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::string& error) {
+// `relax` asks for less when the request cannot be met: from 1 the mayor's
+// house, equipment and some main roads are optional and the plaza may leave the
+// water; from 2 the plaza is small; from 3 there is no equipment; 4 has local
+// streets only. Road widths are never changed.
+inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::string& error,int relax=0) {
     auto get=[&](const std::string& key,int fallback) {
         auto i=params.extra.find(key); return i==params.extra.end()?fallback:static_cast<int>(std::lround(i->second));
     };
     const int w=plan.width,d=plan.depth,area=w*d;
     const bool urban=plan.type=="town";
     const int base=std::clamp(get("assetRoadWidth",2),2,6),mainWidth=base*4,middleWidth=base*2;
-    const int mainCount=std::clamp(get("villageMainRoadCount",urban?4:3),0,4);
+    const int mainCount=relax>=4?0:std::clamp(get("villageMainRoadCount",urban?4:3),0,4);
     const int target=std::clamp(get("assetPlotCount",urban?28:16),1,128);
     const int northKeep=std::clamp(get("northFacingHouseKeepPercent",10),0,100);
     const int sideKeep=std::clamp(get("sideFacingHouseKeepPercent",75),0,100);
-    const bool civicEnabled=get("settlementCivicPlan",0)>0;
+    const bool civicEnabled=get("settlementCivicPlan",0)>0 && relax<3;
     const double wealth=settlement_civic::Wealth(plan,params);
     plan.countryWealth=wealth;
     std::mt19937 rng(params.seed+static_cast<unsigned>(attempt)*0x9e3779b9U);
@@ -188,7 +192,7 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
                 mayorAssets.push_back(asset);
         }
         std::stable_sort(mayorAssets.begin(),mayorAssets.end(),[](const auto&a,const auto&b){return a.w*a.d>b.w*b.d;});
-        if(mayorAssets.empty()){error="Wealth 2.0 requires a large residential asset with a south-facing exterior door";return false;}
+        if(mayorAssets.empty()&&!relax){error="Wealth 2.0 requires a large residential asset with a south-facing exterior door";return false;}
     }
     std::shuffle(assets.begin(),assets.end(),rng);
     // Houses are drawn before any lot is taken: south-facing types are dealt in
@@ -267,12 +271,14 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
     }
     const bool waterfront=plan.settlementSite=="oasis" || plan.settlementSite=="lake" ||
         plan.settlementSite=="river" || plan.settlementSite=="coast";
-    const int plazaSize=get("settlementPlazaSize",mainWidth+(urban?8:4)+(waterfront&&mainCount==4?mainWidth:0));
+    const int plazaSize=get("settlementPlazaSize",relax>=2?(mainCount?mainWidth:middleWidth):
+        mainWidth+(urban?8:4)+(waterfront&&mainCount==4?mainWidth:0));
     if (plazaSize < 2 || plazaSize > std::min(w, d)) {
         error = "Settlement plaza size must be between 2 and the shorter map dimension";
         return false;
     }
     Point center{-1,-1}; double best=-1e20;
+    bool anyShore=false;
     auto findCenter=[&](){
     for(int y=plazaSize;y<d-plazaSize;y+=(waterfront?1:2)) for(int x=plazaSize;x<w-plazaSize;x+=(waterfront?1:2)) {
         if(!square(x-plazaSize/2,y-plazaSize/2,plazaSize,true)) continue;
@@ -286,7 +292,7 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
                 seedRoad|=plan.biomes[yy*w+xx]==ROAD || plan.biomes[yy*w+xx]==TOWN_PAVEMENT;
             if(!seedRoad)continue;
         }
-        if(waterfront) {
+        if(waterfront && !anyShore) {
             int shore=w+d;
             const int left=x-plazaSize/2,top=y-plazaSize/2;
             for(int k=0;k<plazaSize;++k) {
@@ -330,6 +336,11 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
             }
         }
         findCenter();
+    }
+    if(center.x<0 && relax) {
+        // Away from the water, then outside the cleared ground.
+        anyShore=true;findCenter();
+        if(center.x<0){plan.settlementMask.clear();findCenter();}
     }
     if(center.x<0) {error="No dry village center can fit the requested main-road width";return false;}
     plan.regions.clear();plan.markers.clear();
@@ -470,10 +481,14 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
             (turn+i+(mainCount==2?1:2))%4,(turn+i+3)%4};
         mains=openMains(rotated);
     }
-    if(!mains) {error="Requested main roads cannot leave the village center on this terrain";return false;}
+    if(!mains) {
+        if(!relax){error="Requested main roads cannot leave the village center on this terrain";return false;}
+        openMains(order);
+    }
+    const bool noArms=std::none_of(std::begin(opened),std::end(opened),[](bool arm){return arm;});
     // A village without outward trading routes still needs local access.
     // These streets stay within the developed clearing and create no exits.
-    if(mainCount==0) {
+    if(mainCount==0 || noArms) {
         const int length=std::max(32,std::min(w,d)/2);
         for(int i=0;i<2;++i) openArm(order[i],middleWidth,false,length);
         if(!opened[0]&&!opened[2]) for(int i=2;i<4;++i) openArm(order[i],middleWidth,false,length);
@@ -914,6 +929,12 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         while(!civicReady && widenClearing()) if(!prepareCivic())civicStreets();
         widened=0;
     }
+    if(relax && !civicReady) {
+        // Keep whatever fits: first without the mayor's house, then without
+        // the equipment too.
+        if(needsMayor){needsMayor=false;if(!prepareCivic())civicStreets();}
+        civicReady=true;
+    }
     auto largeHouseCount=[&](){
         int count=0;
         for(const auto&r:plan.regions)if(r.kind=="asset_plot")count+=std::max(r.x1-r.x0,r.y1-r.y0)+1>12;
@@ -1087,15 +1108,24 @@ inline void ExtendMainRoadsToEdge(MapPlan& plan) {
 inline bool Generate(MapPlan& plan,const MapGenParams& params,std::string& error) {
     const auto it=params.extra.find("candidateCount");
     const int count=it==params.extra.end()?6:std::clamp(static_cast<int>(it->second),1,12);
-    MapPlan best;double score=-std::numeric_limits<double>::infinity();
-    for(int i=0;i<count;++i) {
-        MapPlan candidate=plan;
-        if(!Grow(candidate,params,i,error))continue;
-        if(candidate.qualityScore>score) {score=candidate.qualityScore;best=std::move(candidate);}
+    // An odd settlement is better than none: when the request cannot be met,
+    // ask for less, one step at a time. Report the first reason if all fail.
+    std::string first;
+    for(int relax=0;relax<=4;++relax) {
+        MapPlan best;double score=-std::numeric_limits<double>::infinity();
+        for(int i=0;i<count;++i) {
+            MapPlan candidate=plan;
+            if(!Grow(candidate,params,i,error,relax))continue;
+            if(candidate.qualityScore>score) {score=candidate.qualityScore;best=std::move(candidate);}
+        }
+        if(!std::isfinite(score)){if(!relax)first=error;continue;}
+        plan=std::move(best);
+        if(relax)plan.selectionReason+="_relaxed";
+        error.clear();
+        AssignFacilities(plan);
+        return true;
     }
-    if(!std::isfinite(score))return false;
-    plan=std::move(best);
-    AssignFacilities(plan);
-    return true;
+    error=first;
+    return false;
 }
 }
