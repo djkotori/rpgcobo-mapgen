@@ -13,6 +13,145 @@
 namespace village_growth {
 struct Asset { int id,w,d,rotation,doorX,doorY,side,limitGroup,maxCount,residential; };
 struct Point { int x,y; };
+// Village paths are trodden, not surveyed: their edges bulge outward in small
+// clumps. Only ground turns into road, so no route or lot changes.
+inline void RoughenLanes(MapPlan& plan) {
+    const int w=plan.width,d=plan.depth;
+    std::vector<unsigned char> protect(plan.biomes.size(),0);
+    for(const auto&r:plan.regions) {
+        if(r.kind!="asset_plot"&&r.kind!="village_open_space"&&r.kind!="settlement_facility"&&r.kind!="asset_bridge")continue;
+        for(int y=std::max(0,r.y0-1);y<=std::min(d-1,r.y1+1);++y)
+            for(int x=std::max(0,r.x0-1);x<=std::min(w-1,r.x1+1);++x)protect[y*w+x]=1;
+    }
+    for(int pass=0;pass<2;++pass) {
+        const auto before=plan.biomes;
+        for(int y=4;y<d-4;++y)for(int x=4;x<w-4;++x) {
+            const int i=y*w+x;const auto b=before[i];
+            if((b!=PLAIN&&b!=DESERT&&b!=FOREST)||protect[i]||(!plan.settlementMask.empty()&&!plan.settlementMask[i]))continue;
+            if(before[i-1]!=ROAD&&before[i+1]!=ROAD&&before[i-w]!=ROAD&&before[i+w]!=ROAD)continue;
+            std::uint32_t noise=plan.seed^(static_cast<std::uint32_t>(x/3)*73856093U)^
+                (static_cast<std::uint32_t>(y/3)*19349663U)^(static_cast<std::uint32_t>(pass)*83492791U);
+            noise^=noise>>16;noise*=0x7feb352dU;noise^=noise>>15;noise*=0x846ca68bU;noise^=noise>>16;
+            if(noise%100<(pass?20U:50U))plan.biomes[i]=ROAD;
+        }
+    }
+}
+
+// Village lanes give way to the homes on them: a street leans toward a home
+// that stands back and wanders a little elsewhere, two columns at a time. It
+// only takes ground it can use, and door paths and street markers follow it.
+inline void BendLanes(MapPlan& plan,std::vector<int>& rank,std::vector<int>& roadId,int width) {
+    const int w=plan.width,d=plan.depth,reach=width-1;
+    std::vector<unsigned char> lot(plan.biomes.size(),0);
+    for(const auto&r:plan.regions) {
+        if(r.kind!="asset_plot"&&r.kind!="village_open_space"&&r.kind!="settlement_facility"&&r.kind!="asset_bridge")continue;
+        for(int y=std::max(0,r.y0-1);y<=std::min(d-1,r.y1+1);++y)
+            for(int x=std::max(0,r.x0-1);x<=std::min(w-1,r.x1+1);++x)lot[y*w+x]=1;
+    }
+    const auto ground=static_cast<std::uint8_t>(plan.settlementSite=="oasis"?DESERT:PLAIN);
+    for(auto&street:plan.regions) {
+        if(street.kind!="village_middle_road"||street.y1-street.y0+1!=width||street.x1-street.x0+1<width*4)continue;
+        const int x0=street.x0,y0=street.y0,id=street.id,columns=street.x1-x0+1,blocks=(columns+1)/2;
+        auto other=[&](int i){return rank[i]>0&&roadId[i]!=id;};
+        // Junctions, the plaza and bridges stay where they were laid.
+        std::vector<unsigned char> fixed(columns,0);
+        for(int c=0;c<columns;++c) {
+            bool held=false;
+            for(int y=y0-1;y<=y0+width;++y) {
+                const int i=y*w+x0+c;
+                const bool strip=y>=y0&&y<y0+width;
+                // A street carried on from this one joins it end to end.
+                held|=other(i)||(strip&&(other(i-1)||other(i+1)||rank[i]!=width||plan.biomes[i]==BRIDGE));
+            }
+            if(held)for(int k=std::max(0,c-2);k<=std::min(columns-1,c+2);++k)fixed[k]=1;
+        }
+        // Whether the whole street width, with two clear rows beside it, fits
+        // `shift` rows away.
+        auto fits=[&](int x,int shift) {
+            for(int y=y0+shift-2;y<y0+shift+width+2;++y) {
+                if(y<1||y>=d-1)return false;
+                const int i=y*w+x;
+                if(other(i))return false;
+                if(y<y0+shift||y>=y0+shift+width)continue;
+                const auto b=plan.biomes[i];
+                if(lot[i]||(b!=PLAIN&&b!=DESERT&&b!=FOREST&&b!=ROAD))return false;
+                if(!plan.settlementMask.empty()&&!plan.settlementMask[i])return false;
+            }
+            return true;
+        };
+        std::vector<int> low(blocks,-reach),high(blocks,reach);
+        for(int c=0;c<columns;++c) {
+            int up=0,down=0;
+            if(!fixed[c]) {
+                while(up<reach&&fits(x0+c,-up-1))++up;
+                while(down<reach&&fits(x0+c,down+1))++down;
+            }
+            low[c/2]=std::max(low[c/2],-up);high[c/2]=std::min(high[c/2],down);
+        }
+        // Neighbouring blocks differ by one row at most, so the lane never breaks.
+        for(int b=1;b<blocks;++b){low[b]=std::max(low[b],low[b-1]-1);high[b]=std::min(high[b],high[b-1]+1);}
+        for(int b=blocks-2;b>=0;--b){low[b]=std::max(low[b],low[b+1]-1);high[b]=std::min(high[b],high[b+1]+1);}
+        auto knot=[&](int k) {
+            std::uint32_t mix=plan.seed^(static_cast<std::uint32_t>(id)*73856093U)^(static_cast<std::uint32_t>(k)*19349663U);
+            mix^=mix>>16;mix*=0x7feb352dU;mix^=mix>>15;mix*=0x846ca68bU;mix^=mix>>16;
+            return static_cast<int>(mix%(2*reach+1))-reach;
+        };
+        std::vector<int> pull(columns,0),homes(columns,0);
+        for(const auto&m:plan.markers) {
+            if(m.kind!="asset_approach"||m.x<x0||m.x>=x0+columns||m.y<y0||m.y>=y0+width)continue;
+            for(const auto&r:plan.regions) {
+                if(r.kind!="asset_plot"||r.id!=m.id)continue;
+                const bool north=m.y==y0;
+                const int yard=north?y0-r.y1-1:r.y0-y0-width;
+                const int lean=std::clamp(yard-2,0,reach)*(north?-1:1);
+                for(int x=std::max(x0,r.x0);x<=std::min(x0+columns-1,r.x1);++x){pull[x-x0]+=lean;++homes[x-x0];}
+            }
+        }
+        std::vector<int> shift(columns,0);
+        int previous=0;
+        for(int b=0;b<blocks;++b) {
+            const int c=b*2,next=std::min(columns-1,c+1);
+            int target=knot(b/6)+(knot(b/6+1)-knot(b/6))*(b%6)/6;
+            const int n=homes[c]+homes[next];
+            if(n)target=static_cast<int>(std::lround(static_cast<double>(pull[c]+pull[next])/n));
+            int from=low[b],to=high[b];
+            if(b){from=std::max(from,previous-1);to=std::min(to,previous+1);}
+            previous=std::clamp(target,from,to);
+            shift[c]=shift[next]=previous;
+        }
+        // Door paths that have to grow once their end of the street moves away.
+        std::vector<Point> paths;
+        for(auto&m:plan.markers) {
+            const bool street_side=m.kind=="asset_approach"||m.kind=="village_open_space_approach"||
+                m.kind=="settlement_facility_access"||m.kind=="settlement_mayor";
+            if(!street_side||m.x<x0||m.x>=x0+columns||m.y<y0||m.y>=y0+width)continue;
+            const bool north=m.y==y0;
+            const int edge=north?y0-1:y0+width;
+            if(m.kind!="settlement_mayor"&&plan.biomes[edge*w+m.x]==ROAD&&rank[edge*w+m.x]==0) {
+                for(int x=m.x;x<=std::min(x0+columns-1,m.x+1);++x) {
+                    const int s=shift[x-x0];
+                    if(north)for(int y=y0;y<y0+s;++y)paths.push_back({x,y});
+                    else for(int y=y0+width+s;y<y0+width;++y)paths.push_back({x,y});
+                }
+            }
+            // Routes are two cells wide: stand where both columns carry road.
+            const int a=shift[m.x-x0],b=shift[std::min(columns-1,m.x+1-x0)];
+            m.y+=north?std::max(a,b):std::min(a,b);
+        }
+        for(int c=0;c<columns;++c) {
+            if(!shift[c])continue;
+            for(int y=y0;y<y0+width;++y){const int i=y*w+x0+c;plan.biomes[i]=ground;rank[i]=0;roadId[i]=0;}
+        }
+        for(int c=0;c<columns;++c) {
+            if(!shift[c])continue;
+            for(int y=y0+shift[c];y<y0+shift[c]+width;++y){const int i=y*w+x0+c;plan.biomes[i]=ROAD;rank[i]=width;roadId[i]=id;}
+        }
+        for(const Point&p:paths)plan.biomes[p.y*w+p.x]=ROAD;
+        const auto [north,south]=std::minmax_element(shift.begin(),shift.end());
+        street.y0=y0+std::min(0,*north);street.y1=y0+width-1+std::max(0,*south);
+    }
+}
+
 inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::string& error) {
     auto get=[&](const std::string& key,int fallback) {
         auto i=params.extra.find(key); return i==params.extra.end()?fallback:static_cast<int>(std::lround(i->second));
@@ -486,11 +625,12 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
     };
     auto developed=[&](int i){return plan.settlementMask.empty()||plan.settlementMask[i];};
     auto buildable=[&](int i,int x,int y){return !occupied[i]&&!bridgeEnvelope[i]&&!rank[i]&&ground(x,y)&&developed(i);};
-    // Lot plus front yard up to the street (end coordinates excluded).
+    // Lot plus front yard up to the street (end coordinates excluded). A
+    // village home may stand `setback` cells further back than the minimum.
     struct Yard { int x,y,x0,y0,x1,y1; };
-    auto yardOf=[&](const Asset& a,int fx,int fy,int side) {
-        const int x=side==1?fx-a.w-2:side==3?fx+3:fx-a.doorX;
-        const int y=side==0?fy+3:side==2?fy-a.d-2:fy-a.doorY;
+    auto yardOf=[&](const Asset& a,int fx,int fy,int side,int setback) {
+        const int x=side==1?fx-a.w-2-setback:side==3?fx+3+setback:fx-a.doorX;
+        const int y=side==0?fy+3+setback:side==2?fy-a.d-2-setback:fy-a.doorY;
         Yard r{x,y,x-2,y-2,x+a.w+2,y+a.d+2};
         if(side==0)r.y0=fy+1;
         if(side==1)r.x1=fx;
@@ -500,8 +640,8 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
     };
     // Turn one frontage into a plot (or open ground). (fx,fy) is the street
     // cell in front of the door; the caller has already checked the space.
-    auto reserveLot=[&](const Asset& a,int fx,int fy,int side,int width,bool openLot) {
-        const Yard yard=yardOf(a,fx,fy,side);
+    auto reserveLot=[&](const Asset& a,int fx,int fy,int side,int width,bool openLot,int setback) {
+        const Yard yard=yardOf(a,fx,fy,side,setback);
         const int x=yard.x,y=yard.y;
         for(int yy=yard.y0;yy<yard.y1;++yy)for(int xx=yard.x0;xx<yard.x1;++xx)occupied[yy*w+xx]=1;
         for(int yy=y-2;yy<y+a.d+2;++yy) for(int xx=x-2;xx<x+a.w+2;++xx) {
@@ -558,8 +698,12 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         const auto free=integral([&](int i,int x,int y){return !occupied[i]&&!bridgeEnvelope[i]&&ground(x,y)&&developed(i);});
         for(int y=4;y+middleWidth+4<=d;++y) for(int step:{-1,1}) {
             // Keep parallel streets apart: no road within four rows either way.
+            // Village lanes keep a different distance from row to row.
+            std::uint32_t mix=plan.seed^(static_cast<std::uint32_t>(y)*19349663U)^(static_cast<std::uint32_t>(step+2)*83492791U);
+            mix^=mix>>16;mix*=0x7feb352dU;mix^=mix>>15;
+            const int apart=urban?4:4+static_cast<int>(mix%9);
             auto open=[&](int x){
-                return x>=2&&x<w-2 && !within(any,x,y-4,x+1,y+middleWidth+4) &&
+                return x>=2&&x<w-2 && !within(any,x,std::max(0,y-apart),x+1,std::min(d,y+middleWidth+apart)) &&
                     within(free,x,y,x+1,y+middleWidth)==middleWidth;
             };
             for(int from=3;from<w-3;++from) {
@@ -601,19 +745,24 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         if(a.maxCount>0 && facilityCounts[a.limitGroup]>=a.maxCount)return false;
         const auto blocked=integral([&](int i,int x,int y){return !buildable(i,x,y);});
         const auto wider=integral([&](int i,int,int){return rank[i]>middleWidth;});
+        // Village homes keep uneven front yards and side gaps; a home that
+        // only fits without them still gets built.
+        int setback=0,left=0,right=0;
+        if(!urban){setback=static_cast<int>(rng()%7);left=static_cast<int>(rng()%9);right=static_cast<int>(rng()%9);}
         double best=std::numeric_limits<double>::infinity();
         int doorStreet=0,streetY=0,streetWidth=0;
         Street street{0,0,0,0};
         auto consider=[&](int fx,int fy,int width,int added,const Street& piece) {
-            const int x=fx-a.doorX,y=fy-a.d-2;
-            if(x<3||y<3||x+a.w+3>=w||fy+1>=d)return false;
-            if(within(blocked,x-2,y-2,x+a.w+2,fy))return false;
+            const int x=fx-a.doorX,y=fy-a.d-2-setback;
+            if(x-left<3||y<3||x+a.w+right+3>=w||fy+1>=d)return false;
+            if(within(blocked,x-2-left,y-2,x+a.w+2+right,fy))return false;
             if(width<mainWidth && within(wider,x-3,y-3,x+a.w+3,fy+1))return false;
             const double score=std::hypot(x+a.w*.5-center.x,y+a.d*.5-center.y)+
                 (added?8+added*.5:0)+std::uniform_real_distribution<double>(0,3)(rng);
             if(score<best){best=score;doorStreet=fx;streetY=fy;streetWidth=width;street=piece;}
             return true;
         };
+        for(;;) {
         for(int y=3;y<d-3;++y) for(int x=3;x<w-3;++x) {
             const int r=rank[y*w+x];
             if(r<middleWidth||inPlaza(x,y)||rank[(y-1)*w+x]||rank[y*w+x+1]!=r)continue;
@@ -629,9 +778,17 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
                 if(consider(fx,y,middleWidth,std::abs(end-from)+1,{y,from,end,step}))break;
             }
         });
+        if(std::isfinite(best)||(!setback&&!left&&!right))break;
+        setback=left=right=0;
+        }
         if(!std::isfinite(best))return false;
         if(street.step)paveStreet(street);
-        reserveLot(a,doorStreet,streetY,2,streetWidth,false);
+        reserveLot(a,doorStreet,streetY,2,streetWidth,false,setback);
+        const int x=doorStreet-a.doorX,y=streetY-a.d-2-setback;
+        for(int yy=y-2;yy<streetY;++yy) {
+            for(int k=1;k<=left;++k)occupied[yy*w+x-2-k]=1;
+            for(int k=0;k<right;++k)occupied[yy*w+x+a.w+2+k]=1;
+        }
         return true;
     };
     auto placeWidening=[&](const Asset& a) {
@@ -680,18 +837,33 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
                 const bool openLot=draw%100>=static_cast<unsigned>(keep);
                 if(openLot && openLots>=openLotBudget)continue;
                 if(!openLot && a.maxCount>0 && facilityCounts[a.limitGroup]>=a.maxCount)continue;
-                const Yard yard=yardOf(a,f.x,f.y,f.side);
-                if(yard.x<3||yard.y<3||yard.x+a.w+3>=w||yard.y+a.d+3>=d)continue;
-                bool fits=true;
-                for(int yy=yard.y0;yy<yard.y1&&fits;++yy) for(int xx=yard.x0;xx<yard.x1;++xx)
-                    if(!buildable(yy*w+xx,xx,yy)){fits=false;break;}
-                if(!fits)continue;
+                auto fitsAt=[&](int setback) {
+                    const Yard yard=yardOf(a,f.x,f.y,f.side,setback);
+                    if(yard.x<3||yard.y<3||yard.x+a.w+3>=w||yard.y+a.d+3>=d)return false;
+                    for(int yy=yard.y0;yy<yard.y1;++yy) for(int xx=yard.x0;xx<yard.x1;++xx)
+                        if(!buildable(yy*w+xx,xx,yy))return false;
+                    return true;
+                };
+                int setback=urban||openLot?0:static_cast<int>((draw>>8)%4);
+                if(setback&&!fitsAt(setback))setback=0;
+                if(!fitsAt(setback))continue;
+                // A village home also wants its own distance from what is
+                // already there; a frontage that cannot give it stays empty.
+                auto crowded=[&](int pad) {
+                    const Yard spot=yardOf(a,f.x,f.y,f.side,setback);
+                    for(int yy=std::max(0,spot.y0-pad);yy<std::min(d,spot.y1+pad);++yy)
+                        for(int xx=std::max(0,spot.x0-pad);xx<std::min(w,spot.x1+pad);++xx)
+                            if(occupied[yy*w+xx]&&!rank[yy*w+xx])return true;
+                    return false;
+                };
+                if(!urban&&!openLot&&crowded(static_cast<int>((draw>>12)%9)))break;
+                const Yard yard=yardOf(a,f.x,f.y,f.side,setback);
                 const int x=yard.x,y=yard.y;
                 int strongest=0;
                 for(int yy=y-3;yy<=y+a.d+2;++yy) for(int xx=x-3;xx<=x+a.w+2;++xx)
                     strongest=std::max(strongest,rank[yy*w+xx]);
                 if(strongest>f.width)continue;
-                reserveLot(a,f.x,f.y,f.side,f.width,openLot);
+                reserveLot(a,f.x,f.y,f.side,f.width,openLot,setback);
                 break;
             }
         }
@@ -782,6 +954,58 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
             std::copy(std::begin(startOpened),std::end(startOpened),opened);
         }
     }
+    // Lots were reserved row by row, so neighbours tend to share one front
+    // line. Once every home stands, slide each south-facing one forward or
+    // back over ground that is still free, away from its neighbours' line.
+    auto staggerHomes=[&]() {
+        struct Home { std::size_t region; int street; };
+        std::vector<Home> homes;
+        for(const auto&m:plan.markers) {
+            if(m.kind!="asset_approach")continue;
+            for(std::size_t i=0;i<plan.regions.size();++i) {
+                const auto&r=plan.regions[i];
+                if(r.kind=="asset_plot"&&r.id==m.id&&m.y>r.y1)homes.push_back({i,m.y});
+            }
+        }
+        std::sort(homes.begin(),homes.end(),[&](const Home&a,const Home&b){return plan.regions[a.region].x0<plan.regions[b.region].x0;});
+        const auto soil=static_cast<std::uint8_t>(plan.settlementSite=="oasis"?DESERT:PLAIN);
+        for(const Home&home:homes) {
+            auto&r=plan.regions[home.region];
+            const int hw=r.x1-r.x0+1,hd=r.y1-r.y0+1,fy=home.street,now=fy-r.y1-3;
+            if(now<0)continue;
+            auto freeRow=[&](int y) {
+                if(y<1)return false;
+                for(int x=r.x0-2;x<r.x1+3;++x)if(!buildable(y*w+x,x,y)||rank[(y-1)*w+x]>r.frontageWidth)return false;
+                return true;
+            };
+            int deepest=now;
+            while(deepest<10&&fy-hd-2-(deepest+1)>=3&&freeRow(fy-hd-4-(deepest+1)))++deepest;
+            std::vector<int> best;int bestGap=-1;
+            for(int setback=0;setback<=deepest;++setback) {
+                const int bottom=fy-3-setback;
+                int gap=4;
+                for(const auto&b:plan.regions) {
+                    if(b.kind!="asset_plot"||&b==&r||std::abs(b.y1-bottom)>16)continue;
+                    if(std::max(b.x0-r.x1,r.x0-b.x1)-1>20)continue;
+                    gap=std::min(gap,std::abs(b.y1-bottom));
+                }
+                if(gap>bestGap){bestGap=gap;best.clear();}
+                if(gap==bestGap)best.push_back(setback);
+            }
+            const int setback=best[rng()%best.size()];
+            if(setback==now)continue;
+            const int top=fy-hd-2-setback,dx=r.doorX,door=r.doorY-r.y0;
+            for(int y=r.y0;y<fy;++y)for(int x=r.x0;x<=r.x1;++x)
+                if(y<=r.y1||x==dx||x==dx+1)plan.biomes[y*w+x]=soil;
+            for(int y=r.y0-2;y<fy;++y)for(int x=r.x0-2;x<r.x1+3;++x)occupied[y*w+x]=0;
+            for(int y=top-2;y<fy;++y)for(int x=r.x0-2;x<r.x1+3;++x)occupied[y*w+x]=1;
+            for(int y=top-2;y<top+hd+2;++y)for(int x=r.x0-2;x<r.x1+3;++x)plan.biomes[y*w+x]=soil;
+            for(int y=top;y<top+hd;++y)for(int x=r.x0;x<r.x0+hw;++x)plan.biomes[y*w+x]=TOWN_WOOD_FLOOR;
+            for(int y=top+hd;y<=fy;++y)for(int k=0;k<2;++k)plan.biomes[y*w+dx+k]=ROAD;
+            r.y0=top;r.y1=top+hd-1;r.doorY=top+door;
+        }
+    };
+    if(!urban&&civicReady)staggerHomes();
     if(needsMayor||!civicReady){error=needsMayor?"No large south-facing mayor residence fits near the centre":"No connected civic equipment sites fit near the settlement centre";return false;}
     if(!placed) {error="No door-aligned building frontages fit this village; increase map size or reduce road width";return false;}
     if(urban) {
@@ -789,6 +1013,7 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         for(int i=0;i<area;++i) if(plan.biomes[i]==ROAD && (fullyPaved || rank[i]>=mainWidth))
             plan.biomes[i]=TOWN_PAVEMENT;
     }
+    if(!urban)BendLanes(plan,rank,roadId,middleWidth);
     if(get("wallHeight",0)>0 && !plan.settlementMask.empty()) {
         for(int y=1;y<d-1;++y) for(int x=1;x<w-1;++x) {
             const int i=y*w+x;
@@ -798,6 +1023,7 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
             if(boundary)plan.biomes[i]=WALL;
         }
     }
+    if(!urban)RoughenLanes(plan);
     plan.selectionReason=urban?"town_growth":"village_growth";
     double distanceToCenter=0;
     for(const auto&r:plan.regions) if(r.kind=="asset_plot")
