@@ -54,7 +54,9 @@ inline void BendLanes(MapPlan& plan,std::vector<int>& rank,std::vector<int>& roa
         if(street.kind!="village_middle_road"||street.y1-street.y0+1!=width||street.x1-street.x0+1<width*4)continue;
         const int x0=street.x0,y0=street.y0,id=street.id,columns=street.x1-x0+1,blocks=(columns+1)/2;
         auto other=[&](int i){return rank[i]>0&&roadId[i]!=id;};
-        // Junctions, the plaza and bridges stay where they were laid.
+        // A path from a home facing east or west runs into the end of the street.
+        auto path=[&](int i){return rank[i]==0&&plan.biomes[i]==ROAD;};
+        // Junctions, the plaza, bridges and such entrances stay where they were laid.
         std::vector<unsigned char> fixed(columns,0);
         for(int c=0;c<columns;++c) {
             bool held=false;
@@ -62,7 +64,8 @@ inline void BendLanes(MapPlan& plan,std::vector<int>& rank,std::vector<int>& roa
                 const int i=y*w+x0+c;
                 const bool strip=y>=y0&&y<y0+width;
                 // A street carried on from this one joins it end to end.
-                held|=other(i)||(strip&&(other(i-1)||other(i+1)||rank[i]!=width||plan.biomes[i]==BRIDGE));
+                held|=other(i)||(strip&&(other(i-1)||other(i+1)||path(i-1)||path(i+1)||
+                    rank[i]!=width||plan.biomes[i]==BRIDGE));
             }
             if(held)for(int k=std::max(0,c-2);k<=std::min(columns-1,c+2);++k)fixed[k]=1;
         }
