@@ -50,14 +50,42 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         std::stable_sort(mayorAssets.begin(),mayorAssets.end(),[](const auto&a,const auto&b){return a.w*a.d>b.w*b.d;});
         if(mayorAssets.empty()){error="Wealth 2.0 requires a large residential asset with a south-facing exterior door";return false;}
     }
-    const bool frontOnlyBuildings = sideKeep == 0 ||
-        std::all_of(assets.begin(), assets.end(), [](const auto& asset) {
-            return asset.side == 0 || asset.side == 2;
-        });
     std::shuffle(assets.begin(),assets.end(),rng);
-    // Include compact alternatives in the candidate search, so an early
-    // large manor cannot consume all frontage needed by the requested homes.
-    if(attempt%3==2) std::stable_sort(assets.begin(),assets.end(),[](const Asset& a,const Asset& b){return a.w*a.d<b.w*b.d;});
+    // Houses are drawn before any lot is taken: south-facing types are dealt in
+    // turn from a shuffled deck, and the large ones are placed first. Otherwise
+    // small homes fill every frontage and large ones never fit.
+    auto isLarge=[](const Asset& a){return std::max(a.w,a.d)>12;};
+    std::vector<Asset> smallTypes,largeTypes;
+    for(const auto&a:assets) {
+        if(a.side!=2)continue;
+        auto& deck=isLarge(a)?largeTypes:smallTypes;
+        if(std::none_of(deck.begin(),deck.end(),[&](const auto&t){return t.id==a.id;}))deck.push_back(a);
+    }
+    // Wealth sets the share of large houses: a tenth when poorest, half at
+    // most. Without any small building there is nothing to make room for.
+    const double largeShare=.1+.4*std::clamp((wealth-.7)/1.8,0.0,1.0);
+    const bool shareApplies=std::any_of(assets.begin(),assets.end(),[&](const auto&a){return !isLarge(a);});
+    auto largeAllowed=[&](int houses){return shareApplies?static_cast<int>(houses*largeShare+1e-9):houses;};
+    std::vector<Asset> drawn;
+    std::map<int,int> dealt;
+    auto deal=[&](const std::vector<Asset>& deck,int count) {
+        for(bool more=true;more;) {
+            more=false;
+            for(const auto&a:deck) {
+                if(count<=0)break;
+                if(a.maxCount>0 && dealt[a.limitGroup]>=a.maxCount)continue;
+                ++dealt[a.limitGroup];drawn.push_back(a);--count;more=true;
+            }
+        }
+    };
+    auto draw=[&](int largeCount) {
+        drawn.clear();dealt.clear();
+        deal(largeTypes,largeCount);
+        std::stable_sort(drawn.begin(),drawn.end(),[](const Asset&a,const Asset&b){return a.w*a.d>b.w*b.d;});
+        deal(smallTypes,target-static_cast<int>(drawn.size()));
+    };
+    // Refills after the deck use compact types, which fit the leftover rows.
+    const std::vector<Asset>& refill=shareApplies?smallTypes:largeTypes;
     std::vector<int> rank(area,0),roadId(area,-1),occupied(area,0);
     std::vector<MapPlanRegion> bridges;
     std::vector<unsigned char> bridgeEnvelope(area,0);
@@ -176,7 +204,6 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
     // Centre remains index zero for civic parent links; retained crossings follow it.
     plan.regions.insert(plan.regions.end(),bridges.begin(),bridges.end());
     plan.markers.push_back({"village_center",center.x,center.y,0});
-    std::vector<std::vector<Point>> mainPaths;
     auto paint=[&](const std::vector<Point>& path,int width,int id) {
         int x0=w,y0=d,x1=0,y1=0;
         for(Point p:path) for(int dy=0;dy<width;++dy) for(int dx=0;dx<width;++dx) {
@@ -269,45 +296,47 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         std::reverse(path.begin(),path.end());return path;
     };
     const Point dirs[4]={{0,-1},{1,0},{0,1},{-1,0}};
+    // Vertical arms come first: they are the spines that east-west streets, and
+    // therefore south-facing rows, branch from. Order: N/S, then E/W.
     const int turn=static_cast<int>(rng()%4);
-    std::vector<int> directions;
-    for(int i=0;i<mainCount;++i) directions.push_back((turn+(mainCount==2?i*2:i))%4);
+    const int order[4]={turn%2?2:0,turn%2?0:2,turn/2?3:1,turn/2?1:3};
+    bool opened[4]={};
     int id=1;
-    for(int direction:directions) {
+    auto openArm=[&](int direction,int width,bool major,int maxLength) {
         const Point dir=dirs[direction];
-        Point start{center.x-mainWidth/2,center.y-mainWidth/2};
-        if(dir.x>0)start.x=px+plazaSize-mainWidth;
+        Point start{center.x-width/2,center.y-width/2};
+        if(dir.x>0)start.x=px+plazaSize-width;
         if(dir.x<0)start.x=px;
-        if(dir.y>0)start.y=py+plazaSize-mainWidth;
+        if(dir.y>0)start.y=py+plazaSize-width;
         if(dir.y<0)start.y=py;
-        auto path=route(start,dir,mainWidth,true,w+d);
-        if(path.empty()) {error="Requested main roads cannot leave the village center on this terrain";return false;}
-        paint(path,mainWidth,id++);mainPaths.push_back(path);
-        auto end=path.back();plan.markers.push_back({"village_outbound_road",end.x,end.y,id-1});
+        const auto path=route(start,dir,width,major,maxLength);
+        if(path.empty())return false;
+        paint(path,width,id++);opened[direction]=true;
+        if(major)plan.markers.push_back({"village_outbound_road",path.back().x,path.back().y,id-1});
+        return true;
+    };
+    const auto bare=plan;const auto bareRank=rank;const auto bareRoadId=roadId;
+    auto openMains=[&](const int (&sequence)[4]) {
+        plan=bare;rank=bareRank;roadId=bareRoadId;id=1;
+        std::fill(std::begin(opened),std::end(opened),false);
+        int arms=0;
+        for(int i=0;i<4 && arms<mainCount;++i) if(openArm(sequence[i],mainWidth,true,w+d)) ++arms;
+        return arms>=mainCount;
+    };
+    bool mains=openMains(order);
+    // Terrain can make vertical-first impossible; then take any rotation.
+    for(int i=0;i<4 && !mains;++i) {
+        const int rotated[4]={(turn+i)%4,(turn+i+(mainCount==2?2:1))%4,
+            (turn+i+(mainCount==2?1:2))%4,(turn+i+3)%4};
+        mains=openMains(rotated);
     }
+    if(!mains) {error="Requested main roads cannot leave the village center on this terrain";return false;}
     // A village without outward trading routes still needs local access.
     // These streets stay within the developed clearing and create no exits.
-    if(mainCount==0) for(int i=0;i<4;++i) {
-        const Point dir=dirs[(turn+i)%4];
-        Point start{center.x-middleWidth/2,center.y-middleWidth/2};
-        if(dir.x>0)start.x=px+plazaSize-middleWidth;
-        if(dir.x<0)start.x=px;
-        if(dir.y>0)start.y=py+plazaSize-middleWidth;
-        if(dir.y<0)start.y=py;
-        auto path=route(start,dir,middleWidth,false,std::max(24,std::min(w,d)/3));
-        if(!path.empty()) paint(path,middleWidth,id++);
-    }
-    // As households increase, side streets open from the trading routes.
-    // Each has room for several frontages rather than one route per house.
-    int branchBudget=std::min(static_cast<int>(mainPaths.size())*2,std::max(0,(target-4)/3));
-    for(std::size_t arm=0;arm<mainPaths.size() && branchBudget>0;++arm) {
-        const auto& path=mainPaths[arm]; const Point axis=dirs[directions[arm]];
-        for(int branch=0;branch<2 && branchBudget>0;++branch) {
-            Point start=path[std::min(path.size()-1,path.size()*static_cast<std::size_t>(branch+1)/3)];
-            const Point side=branch==0?Point{-axis.y,axis.x}:Point{axis.y,-axis.x};
-            auto middle=route(start,side,middleWidth,false,std::max(24,std::min(w,d)/3));
-            if(!middle.empty()) {paint(middle,middleWidth,id++);--branchBudget;}
-        }
+    if(mainCount==0) {
+        const int length=std::max(32,std::min(w,d)/2);
+        for(int i=0;i<2;++i) openArm(order[i],middleWidth,false,length);
+        if(!opened[0]&&!opened[2]) for(int i=2;i<4;++i) openArm(order[i],middleWidth,false,length);
     }
     int placed=0,openLots=0;
     std::map<int,int> facilityCounts;
@@ -405,162 +434,304 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         }
         civicReady=true;return true;
     };
-    auto populateFrontages=[&]() {
-    struct Front { int x,y,side,width;double score; };
-    std::vector<Front> fronts;
-    for(int y=3;y<d-3;++y) for(int x=3;x<w-3;++x) {
-        const int r=rank[y*w+x]; if(r<middleWidth||inPlaza(x,y))continue;
-        // Door side points from building to street. The two street cells
-        // beneath the opening must both belong to that street hierarchy.
-        for(int side=0;side<4;++side) {
-            const Point n=dirs[side];
-            const int outside=(y-n.y)*w+x-n.x;
-            if(rank[outside])continue;
-            const int neighbor=(side%2==0)?y*w+x+1:(y+1)*w+x;
-            if(rank[neighbor]!=r)continue;
-            const double dist=std::hypot(x-center.x,y-center.y);
-            fronts.push_back({x,y,side,r,dist+(r==mainWidth?0:30)+std::uniform_real_distribution<double>(0,3)(rng)});
-        }
-    }
-    std::sort(fronts.begin(),fronts.end(),[](const Front&a,const Front&b){return a.score<b.score;});
-    for(const Front& f:fronts) {
-        if(placed>=target)break;
-        for(std::size_t ai=0;ai<assets.size();++ai) {
-            const Asset& a=assets[(ai+static_cast<std::size_t>(placed))%assets.size()];
-            if(a.side!=f.side)continue;
-            int x=f.x-a.doorX,y=f.y-a.doorY;
-            if(f.side==0)y=f.y+3;
-            if(f.side==1)x=f.x-a.w-2;
-            if(f.side==2)y=f.y-a.d-2;
-            if(f.side==3)x=f.x+3;
-            // One stable draw per frontage, independent of asset alternatives
-            // and branch retries: trying another church rotation cannot reroll
-            // the orientation probability or evade the shared facility cap.
-            std::uint32_t draw=plan.seed ^ (static_cast<std::uint32_t>(f.x)*73856093U) ^
-                (static_cast<std::uint32_t>(f.y)*19349663U) ^ (static_cast<std::uint32_t>(f.side)*83492791U);
-            draw^=draw>>16;draw*=0x7feb352dU;draw^=draw>>15;draw*=0x846ca68bU;draw^=draw>>16;
-            const int keep=a.side==0?northKeep:(a.side%2?sideKeep:100);
-            const bool openLot=draw%100>=static_cast<unsigned>(keep);
-            if(openLot && openLots>=openLotBudget)continue;
-            if(!openLot && a.maxCount>0 && facilityCounts[a.limitGroup]>=a.maxCount)continue;
-            if(x<3||y<3||x+a.w+3>=w||y+a.d+3>=d)continue;
-            bool fits=true;
-            for(int yy=y-2;yy<y+a.d+2&&fits;++yy) for(int xx=x-2;xx<x+a.w+2;++xx) {
-                const int i=yy*w+xx;
-                if(occupied[i]||bridgeEnvelope[i]||rank[i]||!ground(xx,yy)||(!plan.settlementMask.empty()&&!plan.settlementMask[i])) {fits=false;break;}
-            }
-            if(!fits)continue;
-            int strongest=0;
-            for(int yy=y-3;yy<=y+a.d+2;++yy) for(int xx=x-3;xx<=x+a.w+2;++xx)
-                strongest=std::max(strongest,rank[yy*w+xx]);
-            if(strongest>f.width)continue;
-            for(int yy=y-2;yy<y+a.d+2;++yy) for(int xx=x-2;xx<x+a.w+2;++xx) {
-                occupied[yy*w+xx]=1;
-                plan.biomes[yy*w+xx]=static_cast<uint8_t>(urban?TOWN_STONE_FLOOR:(plan.settlementSite=="oasis"?DESERT:PLAIN));
-            }
-            for(int yy=y;yy<y+a.d;++yy) for(int xx=x;xx<x+a.w;++xx) plan.biomes[yy*w+xx]=TOWN_WOOD_FLOOR;
-            const int dx=x+a.doorX,dy=y+a.doorY;
-            // Exact door projection, including recessed/off-center entrances.
-            if(f.side%2==0) {
-                const int from=f.side==0?f.y:y+a.d;
-                const int to=f.side==0?y-1:f.y;
-                for(int yy=from;yy<=to;++yy) for(int k=0;k<2;++k) plan.biomes[yy*w+dx+k]=ROAD;
-            } else {
-                const int from=f.side==3?f.x:x+a.w;
-                const int to=f.side==3?x-1:f.x;
-                for(int xx=from;xx<=to;++xx) for(int k=0;k<2;++k) plan.biomes[(dy+k)*w+xx]=ROAD;
-            }
-            const int lotId=openLot?target+openLots:placed;
-            MapPlanRegion r{openLot?"village_open_space":"asset_plot",lotId,x,y,x+a.w-1,y+a.d-1};
-            r.role="MA"+std::string(a.id<10?"00":(a.id<100?"0":""))+std::to_string(a.id);
-            r.rotation=a.rotation;r.doorX=dx;r.doorY=dy;r.frontageWidth=f.width;
-            r.growthStage=f.width==mainWidth?2:3;
-            if(openLot){
-                const unsigned use=(plan.seed+static_cast<unsigned>(lotId))%3;
-                r.role=use==0?"farm":use==1?"park":"vacant_lot";
-                r.rotation=0;r.doorX=r.doorY=-1;
-                for(int yy=y-2;yy<y+a.d+2;++yy)for(int xx=x-2;xx<x+a.w+2;++xx){
-                    auto& b=plan.biomes[yy*w+xx];
-                    if(b==TOWN_WOOD_FLOOR||b==TOWN_STONE_FLOOR)b=static_cast<std::uint8_t>(plan.settlementSite=="oasis"?DESERT:PLAIN);
-                }
-            }
-            plan.regions.push_back(r);
-            int ax=f.x,ay=f.y;
-            if(f.side==0)--ay;
-            if(f.side==3)--ax;
-            plan.markers.push_back({openLot?"village_open_space_approach":"asset_approach",ax,ay,lotId});
-            if(openLot)++openLots;else {++placed;++facilityCounts[a.limitGroup];}
-            break;
-        }
-    }
+    // Summed-area tables answer "does this rectangle touch a marked cell".
+    auto integral=[&](auto marked) {
+        std::vector<int> sum((w+1)*(d+1),0);
+        for(int y=0;y<d;++y)for(int x=0;x<w;++x)
+            sum[(y+1)*(w+1)+x+1]=sum[y*(w+1)+x+1]+sum[(y+1)*(w+1)+x]-sum[y*(w+1)+x]+(marked(y*w+x,x,y)?1:0);
+        return sum;
     };
-    if(prepareCivic())populateFrontages();
-    // Grow the local street network only when the existing frontages are
-    // exhausted. Trial streets that add no homes are rolled back completely.
-    for(int wave=0;(placed<target||!civicReady) && wave<target+8;++wave) {
-        struct Branch {Point start,dir;double score;};
-        std::vector<Branch> branches;
-        auto offer=[&](Point p,Point dir) {
-            if(!square(p.x,p.y,middleWidth,true)) return;
-            int free=0;
-            for(int f=middleWidth;f<=32;f+=4) for(int s=-16;s<=16;s+=4) {
-                int x=p.x+dir.x*f-dir.y*s,y=p.y+dir.y*f+dir.x*s;
-                if(x>2&&y>2&&x<w-3&&y<d-3 && ground(x,y) && !rank[y*w+x] && !occupied[y*w+x] &&
-                   (plan.settlementMask.empty()||plan.settlementMask[y*w+x])) ++free;
+    auto within=[&](const std::vector<int>& sum,int x0,int y0,int x1,int y1) {
+        return sum[y1*(w+1)+x1]-sum[y0*(w+1)+x1]-sum[y1*(w+1)+x0]+sum[y0*(w+1)+x0];
+    };
+    auto developed=[&](int i){return plan.settlementMask.empty()||plan.settlementMask[i];};
+    auto buildable=[&](int i,int x,int y){return !occupied[i]&&!bridgeEnvelope[i]&&!rank[i]&&ground(x,y)&&developed(i);};
+    // Lot plus front yard up to the street (end coordinates excluded).
+    struct Yard { int x,y,x0,y0,x1,y1; };
+    auto yardOf=[&](const Asset& a,int fx,int fy,int side) {
+        const int x=side==1?fx-a.w-2:side==3?fx+3:fx-a.doorX;
+        const int y=side==0?fy+3:side==2?fy-a.d-2:fy-a.doorY;
+        Yard r{x,y,x-2,y-2,x+a.w+2,y+a.d+2};
+        if(side==0)r.y0=fy+1;
+        if(side==1)r.x1=fx;
+        if(side==2)r.y1=fy;
+        if(side==3)r.x0=fx+1;
+        return r;
+    };
+    // Turn one frontage into a plot (or open ground). (fx,fy) is the street
+    // cell in front of the door; the caller has already checked the space.
+    auto reserveLot=[&](const Asset& a,int fx,int fy,int side,int width,bool openLot) {
+        const Yard yard=yardOf(a,fx,fy,side);
+        const int x=yard.x,y=yard.y;
+        for(int yy=yard.y0;yy<yard.y1;++yy)for(int xx=yard.x0;xx<yard.x1;++xx)occupied[yy*w+xx]=1;
+        for(int yy=y-2;yy<y+a.d+2;++yy) for(int xx=x-2;xx<x+a.w+2;++xx) {
+            plan.biomes[yy*w+xx]=static_cast<uint8_t>(urban?TOWN_STONE_FLOOR:(plan.settlementSite=="oasis"?DESERT:PLAIN));
+        }
+        for(int yy=y;yy<y+a.d;++yy) for(int xx=x;xx<x+a.w;++xx) plan.biomes[yy*w+xx]=TOWN_WOOD_FLOOR;
+        const int dx=x+a.doorX,dy=y+a.doorY;
+        // Exact door projection, including recessed/off-center entrances.
+        if(side%2==0) {
+            const int from=side==0?fy:y+a.d;
+            const int to=side==0?y-1:fy;
+            for(int yy=from;yy<=to;++yy) for(int k=0;k<2;++k) plan.biomes[yy*w+dx+k]=ROAD;
+        } else {
+            const int from=side==3?fx:x+a.w;
+            const int to=side==3?x-1:fx;
+            for(int xx=from;xx<=to;++xx) for(int k=0;k<2;++k) plan.biomes[(dy+k)*w+xx]=ROAD;
+        }
+        const int lotId=openLot?target+openLots:placed;
+        MapPlanRegion r{openLot?"village_open_space":"asset_plot",lotId,x,y,x+a.w-1,y+a.d-1};
+        r.role="MA"+std::string(a.id<10?"00":(a.id<100?"0":""))+std::to_string(a.id);
+        r.rotation=a.rotation;r.doorX=dx;r.doorY=dy;r.frontageWidth=width;
+        r.growthStage=width==mainWidth?2:3;
+        if(openLot){
+            const unsigned use=(plan.seed+static_cast<unsigned>(lotId))%3;
+            r.role=use==0?"farm":use==1?"park":"vacant_lot";
+            r.rotation=0;r.doorX=r.doorY=-1;
+            for(int yy=y-2;yy<y+a.d+2;++yy)for(int xx=x-2;xx<x+a.w+2;++xx){
+                auto& b=plan.biomes[yy*w+xx];
+                if(b==TOWN_WOOD_FLOOR||b==TOWN_STONE_FLOOR)b=static_cast<std::uint8_t>(plan.settlementSite=="oasis"?DESERT:PLAIN);
             }
-            if(free<8) return;
-            branches.push_back({p,dir,free-std::hypot(p.x-center.x,p.y-center.y)*.25+
-                std::uniform_real_distribution<double>(0,2)(rng)});
+        }
+        plan.regions.push_back(r);
+        plan.markers.push_back({openLot?"village_open_space_approach":"asset_approach",
+            fx-(side==3),fy-(side==0),lotId});
+        if(openLot)++openLots;else {++placed;++facilityCounts[a.limitGroup];}
+    };
+    // A new straight east-west street piece: it leaves existing road behind
+    // column `from` and covers from..to in rows y..y+middleWidth-1.
+    struct Street { int y,from,to,step; };
+    // Visit every place where such a piece can start. `visit(y,from,step,open)`
+    // may walk columns while open(column) holds.
+    auto eachStreetStart=[&](auto visit) {
+        const auto paved=integral([&](int i,int,int){return rank[i]>=middleWidth;});
+        const auto any=integral([&](int i,int,int){return rank[i]>0;});
+        const auto free=integral([&](int i,int x,int y){return !occupied[i]&&!bridgeEnvelope[i]&&ground(x,y)&&developed(i);});
+        for(int y=4;y+middleWidth+4<=d;++y) for(int step:{-1,1}) {
+            // Keep parallel streets apart: no road within four rows either way.
+            auto open=[&](int x){
+                return x>=2&&x<w-2 && !within(any,x,y-4,x+1,y+middleWidth+4) &&
+                    within(free,x,y,x+1,y+middleWidth)==middleWidth;
+            };
+            for(int from=3;from<w-3;++from) {
+                const int behind=step>0?from-middleWidth:from+1;
+                if(behind<0||behind+middleWidth>w)continue;
+                if(within(paved,behind,y,behind+middleWidth,y+middleWidth)!=middleWidth*middleWidth)continue;
+                if(open(from))visit(y,from,step,open);
+            }
+        }
+    };
+    auto paveStreet=[&](const Street& street) {
+        // Paint from the road it leaves, so the region records the junction.
+        const int behind=street.from-street.step*middleWidth;
+        const int left=std::min(behind,street.to);
+        const int right=std::max(behind,street.to);
+        std::vector<Point> path;
+        for(int x=left;x<=right-middleWidth+1;++x)path.push_back({x,street.y});
+        if(path.empty())path.push_back({left,street.y});
+        paint(path,middleWidth,id++);
+    };
+    // The clearing was sized without knowing the drawn houses. When one does
+    // not fit, open more dry ground around it rather than dropping the house.
+    int widened=0;
+    auto widenClearing=[&]() {
+        if(plan.settlementMask.empty()||get("preserveSettlementRoads",0)||widened>=3)return false;
+        ++widened;
+        for(int step=0;step<8;++step) {
+            const auto before=plan.settlementMask;
+            for(int y=1;y<d-1;++y)for(int x=1;x<w-1;++x) {
+                const int i=y*w+x;
+                if(!before[i]&&ground(x,y)&&(before[i-1]||before[i+1]||before[i-w]||before[i+w]))plan.settlementMask[i]=1;
+            }
+        }
+        return true;
+    };
+    // A south-facing home takes the frontage nearest the centre: either along
+    // an existing street, or along a street extended just far enough for it.
+    auto placeSouth=[&](const Asset& a) {
+        if(a.maxCount>0 && facilityCounts[a.limitGroup]>=a.maxCount)return false;
+        const auto blocked=integral([&](int i,int x,int y){return !buildable(i,x,y);});
+        const auto wider=integral([&](int i,int,int){return rank[i]>middleWidth;});
+        double best=std::numeric_limits<double>::infinity();
+        int doorStreet=0,streetY=0,streetWidth=0;
+        Street street{0,0,0,0};
+        auto consider=[&](int fx,int fy,int width,int added,const Street& piece) {
+            const int x=fx-a.doorX,y=fy-a.d-2;
+            if(x<3||y<3||x+a.w+3>=w||fy+1>=d)return false;
+            if(within(blocked,x-2,y-2,x+a.w+2,fy))return false;
+            if(width<mainWidth && within(wider,x-3,y-3,x+a.w+3,fy+1))return false;
+            const double score=std::hypot(x+a.w*.5-center.x,y+a.d*.5-center.y)+
+                (added?8+added*.5:0)+std::uniform_real_distribution<double>(0,3)(rng);
+            if(score<best){best=score;doorStreet=fx;streetY=fy;streetWidth=width;street=piece;}
+            return true;
         };
-        for(Point dir:dirs) {
-            Point p{center.x-middleWidth/2,center.y-middleWidth/2};
-            if(dir.x>0)p.x=px+plazaSize-middleWidth;
-            if(dir.x<0)p.x=px;
-            if(dir.y>0)p.y=py+plazaSize-middleWidth;
-            if(dir.y<0)p.y=py;
-            offer(p,dir);
+        for(int y=3;y<d-3;++y) for(int x=3;x<w-3;++x) {
+            const int r=rank[y*w+x];
+            if(r<middleWidth||inPlaza(x,y)||rank[(y-1)*w+x]||rank[y*w+x+1]!=r)continue;
+            consider(x,y,r,0,{0,0,0,0});
         }
-        for(int y=3;y<d-middleWidth-3;++y) for(int x=3;x<w-middleWidth-3;++x) {
-            if((x+y)%8 || inPlaza(x,y) || rank[y*w+x]<middleWidth) continue;
-            bool publicSquare=true;
-            for(int yy=y;yy<y+middleWidth && publicSquare;++yy) for(int xx=x;xx<x+middleWidth;++xx)
-                if(rank[yy*w+xx]<middleWidth) {publicSquare=false;break;}
-            if(publicSquare) for(Point dir:dirs) offer({x,y},dir);
+        eachStreetStart([&](int y,int from,int step,const auto& open) {
+            for(int to=from;open(to);to+=step) {
+                // The door's far column sits on the newest street column.
+                const int fx=step>0?to-1:to;
+                const int x=fx-a.doorX;
+                int end=to;
+                while((step>0?end<x+a.w-1:end>x) && open(end+step))end+=step;
+                if(consider(fx,y,middleWidth,std::abs(end-from)+1,{y,from,end,step}))break;
+            }
+        });
+        if(!std::isfinite(best))return false;
+        if(street.step)paveStreet(street);
+        reserveLot(a,doorStreet,streetY,2,streetWidth,false);
+        return true;
+    };
+    auto placeWidening=[&](const Asset& a) {
+        if(a.maxCount>0 && facilityCounts[a.limitGroup]>=a.maxCount)return false;
+        do { if(placeSouth(a))return true; } while(widenClearing());
+        return false;
+    };
+    std::size_t nextDrawn=0,nextRefill=0;
+    auto southRows=[&](int limit) {
+        while(placed<limit && nextDrawn<drawn.size())placeWidening(drawn[nextDrawn++]);
+        for(std::size_t misses=0;placed<limit && misses<refill.size();) {
+            if(placeWidening(refill[nextRefill++%refill.size()]))misses=0;else ++misses;
         }
-        std::sort(branches.begin(),branches.end(),[](const Branch& a,const Branch& b){return a.score>b.score;});
-        bool grew=false;
-        for(std::size_t trial=0;trial<branches.size() && trial<32;++trial) {
-            const auto& b=branches[trial];
-            auto path=route(b.start,b.dir,middleWidth,false,std::max(32,std::min(w,d)/2));
-            if(path.empty()) continue;
-            auto oldPlan=plan;auto oldRank=rank;auto oldRoadId=roadId;auto oldOccupied=occupied;auto oldRng=rng;
-            auto oldFacilityCounts=facilityCounts;
-            const bool oldNeedsMayor=needsMayor,oldCivicReady=civicReady;
-            const int before=placed;
-            const int beforeOpenLots=openLots;
-            int newRoads=1;
-            // Front-only houses need east/west frontage. A north/south
-            // connector must open its cross street in the same trial;
-            // rolling it back for having no side-facing houses prevents
-            // the settlement from ever reaching the next residential row.
-            if(frontOnlyBuildings && b.dir.y && path.size()>static_cast<std::size_t>(middleWidth*3))
-                path.resize(std::min(path.size(),static_cast<std::size_t>(25)));
-            paint(path,middleWidth,id);
-            if(frontOnlyBuildings && b.dir.y){
-                for(const auto& dir:{Point{-1,0},Point{1,0}}){
-                    auto cross=route(path.back(),dir,middleWidth,false,std::max(32,std::min(w,d)/2));
-                    if(!cross.empty())paint(cross,middleWidth,id+newRoads++);
+    };
+    // North, east and west entrances are hard to use in game, so they only fill
+    // frontage that the south rows left behind, and never open a street.
+    auto fillGaps=[&]() {
+        struct Front { int x,y,side,width;double score; };
+        std::vector<Front> fronts;
+        for(int y=3;y<d-3;++y) for(int x=3;x<w-3;++x) {
+            const int r=rank[y*w+x]; if(r<middleWidth||inPlaza(x,y))continue;
+            // Door side points from building to street. The two street cells
+            // beneath the opening must both belong to that street hierarchy.
+            for(int side:{0,1,3}) {
+                const Point n=dirs[side];
+                if(rank[(y-n.y)*w+x-n.x])continue;
+                const int neighbor=(side%2==0)?y*w+x+1:(y+1)*w+x;
+                if(rank[neighbor]!=r)continue;
+                const double dist=std::hypot(x-center.x,y-center.y);
+                fronts.push_back({x,y,side,r,dist+std::uniform_real_distribution<double>(0,3)(rng)});
+            }
+        }
+        std::sort(fronts.begin(),fronts.end(),[](const Front&a,const Front&b){return a.score<b.score;});
+        for(const Front& f:fronts) {
+            if(placed>=target)break;
+            for(std::size_t ai=0;ai<assets.size();++ai) {
+                const Asset& a=assets[(ai+static_cast<std::size_t>(placed))%assets.size()];
+                if(a.side!=f.side)continue;
+                // One stable draw per frontage, independent of asset alternatives:
+                // trying another church rotation cannot reroll the orientation
+                // probability or evade the shared facility cap.
+                std::uint32_t draw=plan.seed ^ (static_cast<std::uint32_t>(f.x)*73856093U) ^
+                    (static_cast<std::uint32_t>(f.y)*19349663U) ^ (static_cast<std::uint32_t>(f.side)*83492791U);
+                draw^=draw>>16;draw*=0x7feb352dU;draw^=draw>>15;draw*=0x846ca68bU;draw^=draw>>16;
+                const int keep=a.side==0?northKeep:sideKeep;
+                const bool openLot=draw%100>=static_cast<unsigned>(keep);
+                if(openLot && openLots>=openLotBudget)continue;
+                if(!openLot && a.maxCount>0 && facilityCounts[a.limitGroup]>=a.maxCount)continue;
+                const Yard yard=yardOf(a,f.x,f.y,f.side);
+                if(yard.x<3||yard.y<3||yard.x+a.w+3>=w||yard.y+a.d+3>=d)continue;
+                bool fits=true;
+                for(int yy=yard.y0;yy<yard.y1&&fits;++yy) for(int xx=yard.x0;xx<yard.x1;++xx)
+                    if(!buildable(yy*w+xx,xx,yy)){fits=false;break;}
+                if(!fits)continue;
+                const int x=yard.x,y=yard.y;
+                int strongest=0;
+                for(int yy=y-3;yy<=y+a.d+2;++yy) for(int xx=x-3;xx<=x+a.w+2;++xx)
+                    strongest=std::max(strongest,rank[yy*w+xx]);
+                if(strongest>f.width)continue;
+                reserveLot(a,f.x,f.y,f.side,f.width,openLot);
+                break;
+            }
+        }
+    };
+    // Civic sites need frontage near the centre. Streets added for them are
+    // tried one at a time and undone unless everything then fits, because a
+    // street also takes up the open ground the equipment needs.
+    auto trialCivic=[&](const auto& open) {
+        const auto oldPlan=plan;const auto oldRank=rank;const auto oldRoadId=roadId;
+        const auto oldOccupied=occupied;const auto oldCounts=facilityCounts;
+        const bool oldNeedsMayor=needsMayor;
+        const int oldPlaced=placed,oldId=id;
+        open();
+        if(prepareCivic())return true;
+        plan=oldPlan;rank=oldRank;roadId=oldRoadId;occupied=oldOccupied;facilityCounts=oldCounts;
+        needsMayor=oldNeedsMayor;placed=oldPlaced;id=oldId;
+        return false;
+    };
+    auto civicStreets=[&]() {
+        struct Trial { Street street;double distance; };
+        std::vector<Trial> trials;
+        eachStreetStart([&](int y,int from,int step,const auto& open) {
+            int to=from;
+            while(std::abs(to-from)<23 && open(to+step))to+=step;
+            if(std::abs(to-from)>=11)
+                trials.push_back({{y,from,to,step},std::hypot((from+to)*.5-center.x,y-center.y)});
+        });
+        std::stable_sort(trials.begin(),trials.end(),[](const auto&a,const auto&b){return a.distance<b.distance;});
+        std::vector<Street> tried;
+        for(const auto& t:trials) {
+            if(tried.size()>=32)break;
+            if(std::any_of(tried.begin(),tried.end(),[&](const auto& o){
+                return o.step==t.street.step && std::abs(o.y-t.street.y)<middleWidth && std::abs(o.from-t.street.from)<8;
+            }))continue;
+            tried.push_back(t.street);
+            if(trialCivic([&]{paveStreet(t.street);}))return true;
+        }
+        return false;
+    };
+    if(!prepareCivic() && !civicStreets()) {
+        // Water or terrain can rule that out; then leave the plaza another way.
+        for(int i=0;i<4 && !civicReady;++i) {
+            if(opened[order[i]] || !openArm(order[i],middleWidth,false,std::max(24,std::min(w,d)/3)))continue;
+            if(!prepareCivic())civicStreets();
+        }
+        // A crowded centre needs more open ground before more streets.
+        while(!civicReady && widenClearing()) if(!prepareCivic())civicStreets();
+        widened=0;
+    }
+    auto largeHouseCount=[&](){
+        int count=0;
+        for(const auto&r:plan.regions)if(r.kind=="asset_plot")count+=std::max(r.x1-r.x0,r.y1-r.y0)+1>12;
+        return count;
+    };
+    if(civicReady) {
+        const bool otherFacings=std::any_of(assets.begin(),assets.end(),[](const auto&a){return a.side!=2;});
+        const int gapShare=otherFacings?std::max(1,target/4):0;
+        const auto startPlan=plan;const auto startRank=rank;const auto startRoadId=roadId;
+        const auto startOccupied=occupied;const auto startCounts=facilityCounts;
+        const int startPlaced=placed,startOpenLots=openLots,startId=id,startWidened=widened;
+        bool startOpened[4];std::copy(std::begin(opened),std::end(opened),startOpened);
+        // A mayor residence is already standing and counts as a large house.
+        for(int quota=std::max(0,(shareApplies?largeAllowed(target):target)-startPlaced);;) {
+            draw(quota);nextDrawn=nextRefill=0;
+            southRows(target-gapShare);
+            fillGaps();
+            southRows(target);
+            // Only when the spines are used up, open another one from the plaza.
+            for(int i=0;i<2 && placed<target;++i) {
+                if(opened[order[i]])continue;
+                const auto oldPlan=plan;const auto oldRank=rank;const auto oldRoadId=roadId;const auto oldOccupied=occupied;
+                const int before=placed,beforeId=id,beforeWidened=widened,beforeOpenLots=openLots;
+                if(!openArm(order[i],middleWidth,false,std::max(32,std::min(w,d)/2)))continue;
+                southRows(target);
+                fillGaps();
+                if(placed==before){
+                    plan=oldPlan;rank=oldRank;roadId=oldRoadId;occupied=oldOccupied;
+                    id=beforeId;widened=beforeWidened;openLots=beforeOpenLots;
                 }
             }
-            if(prepareCivic())populateFrontages();
-            if(placed>before||(!oldCivicReady&&civicReady)) {id+=newRoads;grew=true;break;}
-            plan=std::move(oldPlan);rank=std::move(oldRank);roadId=std::move(oldRoadId);
-            occupied=std::move(oldOccupied);rng=oldRng;
-            facilityCounts=std::move(oldFacilityCounts);
-            needsMayor=oldNeedsMayor;civicReady=oldCivicReady;
-            openLots=beforeOpenLots;
+            // The share holds for the houses that stand, not only the target:
+            // when small ones did not fit, draw fewer large ones and rebuild.
+            const int allowed=largeAllowed(placed);
+            if(quota==0||largeHouseCount()<=allowed)break;
+            quota=std::max(0,std::min(quota-1,allowed-startPlaced));
+            plan=startPlan;rank=startRank;roadId=startRoadId;occupied=startOccupied;facilityCounts=startCounts;
+            placed=startPlaced;openLots=startOpenLots;id=startId;widened=startWidened;
+            std::copy(std::begin(startOpened),std::end(startOpened),opened);
         }
-        if(!grew) break;
     }
     if(needsMayor||!civicReady){error=needsMayor?"No large south-facing mayor residence fits near the centre":"No connected civic equipment sites fit near the settlement centre";return false;}
     if(!placed) {error="No door-aligned building frontages fit this village; increase map size or reduce road width";return false;}
@@ -582,7 +753,8 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
     double distanceToCenter=0;
     for(const auto&r:plan.regions) if(r.kind=="asset_plot")
         distanceToCenter+=std::hypot((r.x0+r.x1)*.5-center.x,(r.y0+r.y1)*.5-center.y);
-    plan.qualityScore=placed*1000.0-distanceToCenter*.1;
+    // Compact layouts must not win by dropping the large houses.
+    plan.qualityScore=placed*1000.0+largeHouseCount()*500.0-distanceToCenter*.1;
     return true;
 }
 
