@@ -649,6 +649,7 @@ bool WritePlanFile(const std::filesystem::path& path, const MapPlan& plan, const
             << ", \"livingArrangement\": \"" << JsonEscape(region.livingArrangement) << "\""
             << ", \"waterSource\": \"" << JsonEscape(region.waterSource) << "\""
             << ", \"hearth\": \"" << JsonEscape(region.hearth) << "\""
+            << ", \"facility\": \"" << JsonEscape(region.facility) << "\""
             << ", \"linkedRegionId\": " << region.linkedRegionId
             << ", \"width\": " << region.width
             << ", \"rotation\": " << region.rotation

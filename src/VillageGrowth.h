@@ -2,6 +2,7 @@
 #include "MapImageGenerator.h"
 #include "SettlementAssetPolicy.h"
 #include "SettlementCivic.h"
+#include "SettlementFacilities.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -1094,6 +1095,7 @@ inline bool Generate(MapPlan& plan,const MapGenParams& params,std::string& error
     }
     if(!std::isfinite(score))return false;
     plan=std::move(best);
+    AssignFacilities(plan);
     return true;
 }
 }
