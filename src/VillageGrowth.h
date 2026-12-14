@@ -370,13 +370,16 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         int strongest=0;
         for(int yy=y-3;yy<=y+depth+2;++yy)for(int xx=x-3;xx<=x+width+2;++xx)strongest=std::max(strongest,rank[yy*w+xx]);
         if(strongest>f.width)return false;
+        const bool park=region.kind=="village_open_space";
         for(int yy=y-2;yy<y+depth+2;++yy)for(int xx=x-2;xx<x+width+2;++xx){
             occupied[yy*w+xx]=1;
-            plan.biomes[yy*w+xx]=static_cast<std::uint8_t>(urban?TOWN_STONE_FLOOR:(plan.settlementSite=="oasis"?DESERT:PLAIN));
+            plan.biomes[yy*w+xx]=static_cast<std::uint8_t>(urban&&!park?TOWN_STONE_FLOOR:(plan.settlementSite=="oasis"?DESERT:PLAIN));
         }
         if(house)for(int yy=y;yy<y+depth;++yy)for(int xx=x;xx<x+width;++xx)plan.biomes[yy*w+xx]=TOWN_WOOD_FLOOR;
         const int dx=x+doorX,dy=y+doorY;
-        if(f.side%2==0){
+        // Open ground is entered from anywhere, so a park gets no path.
+        if(park){}
+        else if(f.side%2==0){
             const int from=f.side==0?f.y:y+depth,to=f.side==0?y-1:f.y;
             for(int yy=from;yy<=to;++yy)for(int k=0;k<2;++k)plan.biomes[yy*w+dx+k]=ROAD;
         }else{
@@ -388,7 +391,7 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         if(house){region.doorX=dx;region.doorY=dy;}
         const int index=static_cast<int>(plan.regions.size());plan.regions.push_back(region);
         const int ax=f.x-(f.side==3),ay=f.y-(f.side==0);
-        MapPlanMarker access{house?"asset_approach":"settlement_facility_access",ax,ay,region.id};
+        MapPlanMarker access{house?"asset_approach":park?"village_open_space_approach":"settlement_facility_access",ax,ay,region.id};
         access.regionIndex=index;access.regionId=region.id;access.role=house?"village_head":region.role;plan.markers.push_back(access);
         if(house){
             MapPlanMarker home{"settlement_mayor",ax,ay,region.id};
@@ -417,7 +420,44 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         // homes. Failed street trials must not leave half a civic centre.
         const auto beforePlan=plan;const auto beforeOccupied=occupied;
         const auto fronts=civicFronts();int number=0;
-        for(const auto&object:settlement_civic::Program(params,wealth)){
+        const auto program=settlement_civic::Program(params,wealth);
+        // All equipment shares one park at least as big as a house lot, so no
+        // small plot is left holding nothing but a path. Larger pieces go first.
+        std::vector<int> order(program.size());
+        for(std::size_t i=0;i<order.size();++i)order[i]=static_cast<int>(i);
+        std::stable_sort(order.begin(),order.end(),[&](int a,int b){return program[a].w*program[a].d>program[b].w*program[b].d;});
+        for(const auto&f:fronts){
+            if(f.distance>24)continue;
+            const int rotation=(f.side+2)%4;
+            std::vector<MapPlanRegion> items;
+            int rowX=0,rowY=0,rowDepth=0,used=0;
+            for(int index:order){
+                const auto&object=program[index];
+                const int width=rotation%2?object.d:object.w,depth=rotation%2?object.w:object.d;
+                if(rowX&&rowX+width>16){rowY+=rowDepth+2;rowX=rowDepth=0;}
+                MapPlanRegion item{"settlement_facility",90000+index};item.role=object.role;
+                item.rotation=rotation;item.objectType=object.type;item.objectVariant=object.variant;item.objectHeight=object.h;
+                item.x0=rowX;item.y0=rowY;item.x1=rowX+width-1;item.y1=rowY+depth-1;
+                items.push_back(item);
+                used=std::max(used,rowX+width);rowX+=width+2;rowDepth=std::max(rowDepth,depth);
+            }
+            const int width=std::max(12,used+2),depth=std::max(12,rowY+rowDepth+2);
+            const int doorX=f.side==1?width-2:f.side==3?0:(width-2)/2;
+            const int doorY=f.side==0?0:f.side==2?depth-2:(depth-2)/2;
+            MapPlanRegion park{"village_open_space",95000};park.role="park";
+            if(!reserveCivicLot(f,width,depth,doorX,doorY,park,false))continue;
+            const int left=plan.regions.back().x0+(width-used)/2,top=plan.regions.back().y0+(depth-rowY-rowDepth)/2;
+            for(auto item:items){
+                item.x0+=left;item.x1+=left;item.y0+=top;item.y1+=top;
+                item.parentIndex=0;item.parentId=0;item.growthStage=0;item.frontageWidth=f.width;
+                const int index=static_cast<int>(plan.regions.size());plan.regions.push_back(item);
+                MapPlanMarker access{"settlement_facility_access",f.x-(f.side==3),f.y-(f.side==0),item.id};
+                access.regionIndex=index;access.regionId=item.id;access.role=item.role;plan.markers.push_back(access);
+            }
+            civicReady=true;return true;
+        }
+        // A crowded centre with no room for one park keeps separate sites.
+        for(const auto&object:program){
             bool fitted=false;
             for(const auto&f:fronts){
                 if(f.distance>24)continue;
@@ -469,8 +509,10 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         }
         for(int yy=y;yy<y+a.d;++yy) for(int xx=x;xx<x+a.w;++xx) plan.biomes[yy*w+xx]=TOWN_WOOD_FLOOR;
         const int dx=x+a.doorX,dy=y+a.doorY;
-        // Exact door projection, including recessed/off-center entrances.
-        if(side%2==0) {
+        // Exact door projection, including recessed/off-center entrances. Open
+        // lots are walked onto from anywhere, so they get no path.
+        if(openLot) {}
+        else if(side%2==0) {
             const int from=side==0?fy:y+a.d;
             const int to=side==0?y-1:fy;
             for(int yy=from;yy<=to;++yy) for(int k=0;k<2;++k) plan.biomes[yy*w+dx+k]=ROAD;
@@ -485,8 +527,15 @@ inline bool Grow(MapPlan& plan,const MapGenParams& params,int attempt,std::strin
         r.rotation=a.rotation;r.doorX=dx;r.doorY=dy;r.frontageWidth=width;
         r.growthStage=width==mainWidth?2:3;
         if(openLot){
-            const unsigned use=(plan.seed+static_cast<unsigned>(lotId))%3;
-            r.role=use==0?"farm":use==1?"park":"vacant_lot";
+            // Poorer villages till more of these lots and leave some bare (half
+            // of the poor share each); towns and villages from 1.6 up have none.
+            // A village's other lots are half fields; inside a town one in ten.
+            const unsigned poorShare=urban?0U:static_cast<unsigned>(std::lround(std::clamp((1.6-wealth)/.9,0.0,1.0)*60));
+            std::uint32_t use=plan.seed^(static_cast<std::uint32_t>(x)*73856093U)^(static_cast<std::uint32_t>(y)*19349663U);
+            use^=use>>16;use*=0x7feb352dU;use^=use>>15;use*=0x846ca68bU;use^=use>>16;
+            const unsigned draw=use%100;
+            const bool field=urban?draw<10:draw<poorShare||!((use>>8)&1);
+            r.role=draw<poorShare/2?"vacant_lot":field?"farm":"park";
             r.rotation=0;r.doorX=r.doorY=-1;
             for(int yy=y-2;yy<y+a.d+2;++yy)for(int xx=x-2;xx<x+a.w+2;++xx){
                 auto& b=plan.biomes[yy*w+xx];
