@@ -36,6 +36,8 @@ struct MapPlanRegion {
     std::string livingArrangement;
     std::string waterSource;
     std::string hearth;
+    // What a settlement building is used for (shop, church, ...); empty for homes.
+    std::string facility;
     int linkedRegionId = -1;
     int width = 0;
     int rotation = 0;

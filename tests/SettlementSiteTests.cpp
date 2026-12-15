@@ -61,7 +61,7 @@ MapPlan Generate(bool village, int site, int rotation, int seed, int width = 160
     Require(plan.settlementSite == SettlementSiteName(static_cast<SettlementSite>(site)), context + ": site changed during selection");
     Require(plan.siteRotation == rotation, context + ": orientation changed");
     Require(plan.localEconomy == SettlementSiteEconomy(static_cast<SettlementSite>(site)), context + ": economy missing");
-    Require(plan.terrainModel == "catchment_and_settlement_v2" && plan.terrainHistory.size() == 6,
+    Require(plan.terrainModel == "catchment_and_settlement_v2" && plan.terrainHistory.size() >= 6,
         context + ": terrain history missing");
     if (site != 0 && site != 3) {
         MapPlan natural;

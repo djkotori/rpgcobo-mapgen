@@ -65,7 +65,9 @@ inline void ApplySettlementDecoration(MapPlan& plan,double wealth,const MapGenPa
         if(lot.role=="farm") {
             const int style=lot.growthStage;
             for(int y=lot.y0+2;y<=lot.y1-2;y+=(style==1?4:2))for(int x=lot.x0+2;x<=lot.x1-2;x+=(style==1?2:4)) {
-                if(style==2 && (std::abs(x-(lot.x0+lot.x1)/2)<2 || std::abs(y-(lot.y0+lot.y1)/2)<2))continue;
+                // Cross paths only fit a wide field; a house-sized one would lose its beds.
+                if(style==2 && lot.x1-lot.x0>=15 && lot.y1-lot.y0>=15 &&
+                    (std::abs(x-(lot.x0+lot.x1)/2)<2 || std::abs(y-(lot.y0+lot.y1)/2)<2))continue;
                 MapPlanRegion r{"settlement_crop",id++,x,y,std::min(x+(style==1?0:1),lot.x1-2),std::min(y+(style==1?1:0),lot.y1-2)};
                 r.role=style==0?"leafy_crop":style==1?"tall_crop":style==2?"herb_crop":((y-lot.y0)%4==0?"leafy_crop":"tall_crop");
                 regions.push_back(r);
