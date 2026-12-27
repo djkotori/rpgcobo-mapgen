@@ -9,6 +9,7 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 add_executable(mapimggen
     main.cpp
     MapQuality.cpp
+    CanyonMapImageGenerator.cpp
     CaveMapImageGenerator.cpp
     ForestMapImageGenerator.cpp
     CastleMapImageGenerator.cpp
@@ -33,6 +34,9 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(canyon_map_tests ../tests/CanyonMapImageGeneratorTests.cpp CanyonMapImageGenerator.cpp MapQuality.cpp utils.cpp)
+    target_include_directories(canyon_map_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME canyon_map COMMAND canyon_map_tests)
     add_executable(world_biome_tests ../tests/WorldBiomeTests.cpp WorldMapImageGenerator.cpp WorldBiomes.cpp WorldBridges.cpp MapQuality.cpp utils.cpp)
     target_include_directories(world_biome_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME world_biomes COMMAND world_biome_tests)

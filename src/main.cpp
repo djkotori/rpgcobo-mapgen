@@ -1,6 +1,7 @@
 #include "MapImageGenerator.h"
 #include "MapQuality.h"
 #include "QualityPolicy.h"
+#include "CanyonMapImageGenerator.h"
 #include "CastleMapImageGenerator.h"
 #include "CaveMapImageGenerator.h"
 #include "DungeonMapImageGenerator.h"
@@ -66,6 +67,7 @@ struct MapTypeSpec {
 const std::vector<MapTypeSpec>& MapTypes() {
     static const std::vector<MapTypeSpec> types = {
         {"world", 256, 256, [](MapGenParams p) { return std::unique_ptr<MapImageGenerator>(std::make_unique<WorldMapImageGenerator>(std::move(p))); }},
+        {"canyon", 200, 200, [](MapGenParams p) { return std::unique_ptr<MapImageGenerator>(std::make_unique<CanyonMapImageGenerator>(std::move(p))); }},
         {"dungeon", 160, 160, [](MapGenParams p) { return std::unique_ptr<MapImageGenerator>(std::make_unique<DungeonMapImageGenerator>(std::move(p))); }},
         {"cave", 160, 160, [](MapGenParams p) { return std::unique_ptr<MapImageGenerator>(std::make_unique<CaveMapImageGenerator>(std::move(p))); }},
         {"forest", 40, 40, [](MapGenParams p) { return std::unique_ptr<MapImageGenerator>(std::make_unique<ForestMapImageGenerator>(std::move(p))); }},
@@ -187,22 +189,31 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt, std::string& outError) {
 
     const MapTypeSpec* type = FindMapType(opt.type);
     if (type == nullptr) {
-        outError = "Unknown map type: " + opt.type + ". Available types: world, dungeon, cave, forest, town, village, castle";
+        outError = "Unknown map type: " + opt.type + ". Available types: world, canyon, dungeon, cave, forest, town, village, castle";
         return false;
     }
-    if (!opt.widthProvided) opt.width = type->defaultWidth;
-    if (!opt.depthProvided) opt.depth = type->defaultDepth;
-    if (opt.width < 16 || opt.width > 1024 || opt.depth < 16 || opt.depth > 1024) {
-        outError = "-w and -d must be in range [16, 1024]";
-        return false;
-    }
-
     if (!opt.seedProvided) {
         const std::uint64_t t = static_cast<std::uint64_t>(
             std::chrono::high_resolution_clock::now().time_since_epoch().count());
         std::seed_seq seq{static_cast<std::uint32_t>(t & 0xffffffffU), static_cast<std::uint32_t>(t >> 32)};
         std::mt19937 rng(seq);
         opt.seed = rng();
+    }
+    if (opt.type == "canyon" && !opt.widthProvided) {
+        std::mt19937 random(opt.seed ^ 0xb5297a4dU);
+        opt.width = std::uniform_int_distribution<int>(160, 256)(random);
+    } else if (!opt.widthProvided) {
+        opt.width = type->defaultWidth;
+    }
+    if (opt.type == "canyon" && !opt.depthProvided) {
+        std::mt19937 random(opt.seed ^ 0x68e31da4U);
+        opt.depth = std::uniform_int_distribution<int>(160, 256)(random);
+    } else if (!opt.depthProvided) {
+        opt.depth = type->defaultDepth;
+    }
+    if (opt.width < 16 || opt.width > 1024 || opt.depth < 16 || opt.depth > 1024) {
+        outError = "-w and -d must be in range [16, 1024]";
+        return false;
     }
     return true;
 }
@@ -224,6 +235,15 @@ bool WriteDataFile(const std::filesystem::path& path, int w, int h, const std::v
 }
 
 const char* BiomeLabel(const std::string& type, int biome) {
+    if (type == "canyon") {
+        static const std::array<const char*, 17> labels = {
+            "FLOOR_LV1", "FLOOR_LV1_SIDE", "FLOOR_LV2", "FLOOR_LV2_SIDE",
+            "FLOOR_LV3", "FLOOR_LV3_SIDE", "FLOOR_LV4", "FLOOR_LV4_SIDE",
+            "FLOOR_LV5", "FLOOR_LV5_SIDE", "CLIFF", "HOLE",
+            "RIVER_LV1", "RIVER_LV2", "RIVER_LV3", "STAIR", "BRIDGE"};
+        return biome >= 0 && biome < static_cast<int>(labels.size())
+            ? labels[static_cast<std::size_t>(biome)] : "UNKNOWN";
+    }
     if (type == "cave") {
         static const std::array<const char*, 10> labels = {"FLOOR_LV1", "FLOOR_LV2", "UNUSED_2", "WALL", "INNERWALL", "UNUSED_5", "LADDER", "RIVER", "LAKE", "SEA"};
         return biome >= 0 && biome < static_cast<int>(labels.size()) ? labels[static_cast<std::size_t>(biome)] : "UNKNOWN";
@@ -240,6 +260,8 @@ const char* BiomeLabel(const std::string& type, int biome) {
     static const std::array<const char*, 21> labels = {"PLAIN", "DESERT", "FOREST", "MOUNTAIN", "EXMOUNTAIN", "ROAD", "BRIDGE", "RIVER", "LAKE", "SEA", "TOWN_FLOOR", "TOWN_WOOD_FLOOR", "TOWN_STONE_FLOOR", "TOWN_FURNITURE", "TOWN_PAVEMENT", "TOWN_SEA", "TOWN_CLIFF", "TOWN_TREES", "CASTLE_WALL_WALK", "COAST", "SNOWFIELD"};
     return biome >= 0 && biome < static_cast<int>(labels.size()) ? labels[static_cast<std::size_t>(biome)] : "UNKNOWN";
 }
+
+std::string FormatParamValue(double v);
 
 bool WriteReportFile(const std::filesystem::path& path, const MapPlan& plan, const MapQualityMetrics& quality, std::string& outError) {
     std::array<int, 22> count{};
@@ -284,10 +306,19 @@ bool WriteReportFile(const std::filesystem::path& path, const MapPlan& plan, con
             << " (projects=" << stage.projects << ", accessCells=" << stage.accessCells << ")\n";
     }
     ofs << "environment=" << plan.environment << '\n';
+    const std::map<std::string, double> resolvedParams(plan.resolvedParams.begin(), plan.resolvedParams.end());
+    for (const auto& parameter : resolvedParams) {
+        ofs << "parameter." << parameter.first << "=" << FormatParamValue(parameter.second) << '\n';
+    }
+    if (plan.type == "canyon") {
+        ofs << "roomCount=" << plan.regions.size() << '\n';
+        ofs << "mainFloorRatio=" << quality.corridorRatio << '\n';
+        ofs << "sideFloorRatio=" << quality.floorRatio - quality.corridorRatio << '\n';
+    }
     ofs << "qualityScore=" << plan.qualityScore << '\n';
     ofs << "selectionReason=" << plan.selectionReason << "\n\n";
     for (int biome = 0; biome < static_cast<int>(count.size()); ++biome) {
-        if (count[static_cast<std::size_t>(biome)] == 0 && biome != SEA) continue;
+        if (count[static_cast<std::size_t>(biome)] == 0 && (plan.type == "canyon" || biome != SEA)) continue;
         ofs << BiomeLabel(plan.type, biome) << "=" << count[static_cast<std::size_t>(biome)] << " (" << pct(count[static_cast<std::size_t>(biome)]) << "%)\n";
     }
     ofs << "\nQUALITY_PASS=" << (quality.Passed() ? "true" : "false") << '\n';
@@ -398,6 +429,15 @@ bool WritePlanFile(const std::filesystem::path& path, const MapPlan& plan, const
     ofs << "  \"siteRotation\": " << plan.siteRotation << ",\n";
     ofs << "  \"localEconomy\": \"" << JsonEscape(plan.localEconomy) << "\",\n";
     ofs << "  \"terrainModel\": \"" << JsonEscape(plan.terrainModel) << "\",\n";
+    if (!plan.resolvedParams.empty()) {
+        ofs << "  \"resolvedParams\": {";
+        const std::map<std::string, double> resolvedParams(plan.resolvedParams.begin(), plan.resolvedParams.end());
+        for (auto parameter = resolvedParams.begin(); parameter != resolvedParams.end(); ++parameter) {
+            if (parameter != resolvedParams.begin()) ofs << ',';
+            ofs << "\"" << JsonEscape(parameter->first) << "\": " << FormatParamValue(parameter->second);
+        }
+        ofs << "},\n";
+    }
     ofs << "  \"terrainHistory\": [";
     for (std::size_t i = 0; i < plan.terrainHistory.size(); ++i) {
         if (i > 0) ofs << ',';
@@ -721,7 +761,7 @@ int main(int argc, char** argv) {
     try {
         if (!ParseArgs(argc, argv, opt, error)) {
             std::cerr << "Argument error: " << error << '\n';
-            std::cerr << "Usage: mapimggen.exe -type world|dungeon|cave|forest|town|village|castle -w 256 -d 256 -seed 12345 [-p key=value] -dir out -out name [--data --png --report --plan --strict]\n";
+            std::cerr << "Usage: mapimggen.exe -type world|canyon|dungeon|cave|forest|town|village|castle -w 256 -d 256 -seed 12345 [-p key=value] -dir out -out name [--data --png --report --plan --strict]\n";
             return 1;
         }
     } catch (const std::exception& ex) {
@@ -780,7 +820,8 @@ int main(int argc, char** argv) {
         if (plan.type == "castle") castle_marks::Paint(plan, rgb);
         const std::filesystem::path pngPath = opt.outDir / (opt.outName + ".png");
         if (!mapgen::WritePngRgb(pngPath.string(), plan.width, plan.depth, rgb, error,
-                                 BuildPngMetadata(opt.type, opt.width, opt.depth, opt.seed, opt.extra))) {
+                                 BuildPngMetadata(opt.type, opt.width, opt.depth, opt.seed,
+                                     plan.resolvedParams.empty() ? opt.extra : plan.resolvedParams))) {
             std::cerr << "PNG write failed: " << error << '\n';
             return 3;
         }

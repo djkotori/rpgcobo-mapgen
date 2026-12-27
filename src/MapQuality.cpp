@@ -1,6 +1,7 @@
 #include "MapQuality.h"
 
 #include "MapImageGenerator.h"
+#include "CanyonMapImageGenerator.h"
 #include "CastleProgram.h"
 
 #include <algorithm>
@@ -13,6 +14,11 @@
 namespace {
 
 bool IsWalkable(const std::string& type, std::uint8_t biome) {
+    if (type == "canyon") {
+        return biome <= CanyonBiomeId(CanyonBiome::FloorLv5Side) ||
+            biome == CanyonBiomeId(CanyonBiome::Stair) ||
+            biome == CanyonBiomeId(CanyonBiome::Bridge);
+    }
     if (type == "cave") {
         return biome == FLOOR_LV1 || biome == FLOOR_LV2 || biome == LADDER;
     }
@@ -28,6 +34,9 @@ bool IsWalkable(const std::string& type, std::uint8_t biome) {
 }
 
 bool IsFloor(const std::string& type, std::uint8_t biome) {
+    if (type == "canyon") {
+        return biome <= CanyonBiomeId(CanyonBiome::FloorLv5Side);
+    }
     if (type == "cave") {
         return biome == FLOOR_LV1 || biome == FLOOR_LV2;
     }
@@ -42,15 +51,23 @@ bool IsFloor(const std::string& type, std::uint8_t biome) {
                 (type == "castle" && biome == CASTLE_WALL_WALK));
 }
 
-bool IsWater(std::uint8_t biome) {
+bool IsWater(const std::string& type, std::uint8_t biome) {
+    if (type == "canyon") {
+        return biome >= CanyonBiomeId(CanyonBiome::RiverLv1) &&
+            biome <= CanyonBiomeId(CanyonBiome::RiverLv3);
+    }
     return biome == RIVER || biome == LAKE || biome == SEA || biome == TOWN_SEA;
 }
 
-bool IsDryLand(std::uint8_t biome) {
-    return !IsWater(biome);
+bool IsDryLand(const std::string& type, std::uint8_t biome) {
+    return !IsWater(type, biome);
 }
 
-bool IsRoadLike(std::uint8_t biome) {
+bool IsRoadLike(const std::string& type, std::uint8_t biome) {
+    if (type == "canyon") {
+        return biome == CanyonBiomeId(CanyonBiome::Bridge) ||
+            (biome <= CanyonBiomeId(CanyonBiome::FloorLv5Side) && (biome % 2 == 0));
+    }
     return biome == ROAD || biome == INNERROAD || biome == BRIDGE;
 }
 
@@ -82,13 +99,13 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
     int corridorCells = 0;
     int landCells = 0;
     for (std::uint8_t biome : plan.biomes) {
-        if (IsDryLand(biome)) {
+        if (IsDryLand(plan.type, biome)) {
             ++landCells;
         }
-        if (IsWater(biome)) {
+        if (IsWater(plan.type, biome)) {
             ++result.waterCells;
         }
-        if (IsRoadLike(biome)) {
+        if (IsRoadLike(plan.type, biome)) {
             ++result.roadCells;
         }
         if (IsWalkable(plan.type, biome)) {
@@ -97,10 +114,13 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
         if (IsFloor(plan.type, biome)) {
             ++floorCells;
         }
-        if (biome == ROAD || (plan.type == "forest" && biome == INNERROAD)) {
+        if (plan.type == "canyon" ? (IsFloor(plan.type, biome) && IsRoadLike(plan.type, biome)) :
+            (biome == ROAD || (plan.type == "forest" && biome == INNERROAD))) {
             ++corridorCells;
         }
-        if (biome == BRIDGE || (plan.type == "cave" && biome == LADDER)) {
+        if ((plan.type == "canyon" && biome == CanyonBiomeId(CanyonBiome::Stair)) ||
+            (plan.type != "canyon" && biome == BRIDGE) ||
+            (plan.type == "cave" && biome == LADDER)) {
             ++result.doorCells;
         }
     }
@@ -147,12 +167,12 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
     };
 
     const auto dryLandRegions = measureComponents([&](int index) {
-        return IsDryLand(plan.biomes[static_cast<std::size_t>(index)]);
+        return IsDryLand(plan.type, plan.biomes[static_cast<std::size_t>(index)]);
     });
     result.dryLandRegions = dryLandRegions.first;
     result.largestDryLandRegion = dryLandRegions.second;
     const auto waterRegions = measureComponents([&](int index) {
-        return IsWater(plan.biomes[static_cast<std::size_t>(index)]);
+        return IsWater(plan.type, plan.biomes[static_cast<std::size_t>(index)]);
     });
     result.waterComponents = waterRegions.first;
 
@@ -160,13 +180,15 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
     std::vector<std::uint8_t> bridgeVisited(static_cast<std::size_t>(total), 0);
     int roadNetworkCells = 0;
     for (int index = 0; index < total; ++index) {
-        if (plan.biomes[static_cast<std::size_t>(index)] == ROAD ||
-            (plan.type == "forest" && plan.biomes[static_cast<std::size_t>(index)] == INNERROAD)) {
+        const auto biome = plan.biomes[static_cast<std::size_t>(index)];
+        if (plan.type == "canyon" ? IsRoadLike(plan.type, biome) :
+            (biome == ROAD || (plan.type == "forest" && biome == INNERROAD))) {
             roadNetworkMask[static_cast<std::size_t>(index)] = 1;
             ++roadNetworkCells;
         }
     }
     for (int start = 0; start < total; ++start) {
+        if (plan.type == "canyon") continue;
         if (bridgeVisited[static_cast<std::size_t>(start)] != 0 ||
             plan.biomes[static_cast<std::size_t>(start)] != BRIDGE) continue;
         bool touchesRoad = false;
@@ -205,7 +227,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
     for (int y = 0; y < plan.depth; ++y) {
         for (int x = 0; x < plan.width; ++x) {
             const int current = CellIndex(x, y, plan.width);
-            if (!IsRoadLike(plan.biomes[static_cast<std::size_t>(current)])) {
+            if (!IsRoadLike(plan.type, plan.biomes[static_cast<std::size_t>(current)])) {
                 continue;
             }
             int roadNeighbors = 0;
@@ -213,7 +235,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
                 const int nx = x + dx[static_cast<std::size_t>(direction)];
                 const int ny = y + dy[static_cast<std::size_t>(direction)];
                 if (InBounds(nx, ny, plan.width, plan.depth) &&
-                    IsRoadLike(plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))])) {
+                    IsRoadLike(plan.type, plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))])) {
                     ++roadNeighbors;
                 }
             }
@@ -359,7 +381,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
             if (plan.settlementMask.size() == plan.biomes.size() &&
                 plan.settlementMask[static_cast<std::size_t>(index)] != 0) {
                 ++developmentCells;
-                if (IsRoadLike(biome)) ++developmentRoadCells;
+                if (IsRoadLike(plan.type, biome)) ++developmentRoadCells;
             }
         }
         for (const MapPlanRegion& region : plan.regions) {
@@ -399,7 +421,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
                 const std::uint8_t biome = plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))];
                 const int i = CellIndex(nx, ny, plan.width);
                 if (plan.settlementMask.size() == plan.biomes.size()) {
-                    if (!plan.settlementMask[i] && IsRoadLike(biome)) hasOutside = true;
+                    if (!plan.settlementMask[i] && IsRoadLike(plan.type, biome)) hasOutside = true;
                     if (plan.settlementMask[i] && IsWalkable(plan.type, biome)) hasInside = true;
                 } else {
                     if (biome == SEA) hasOutside = true;
@@ -516,7 +538,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
         }
         for (int i = 0; i < total; ++i) result.castleKeepFootprintCells += keepFootprint[i];
         if (hasCastleGround) for (int y = castleGround.y0; y <= castleGround.y1; ++y) for (int x = castleGround.x0; x <= castleGround.x1; ++x) {
-            if (InBounds(x,y,plan.width,plan.depth) && !IsWater(plan.biomes[CellIndex(x,y,plan.width)])) ++result.castleFootprintCells;
+            if (InBounds(x,y,plan.width,plan.depth) && !IsWater(plan.type, plan.biomes[CellIndex(x,y,plan.width)])) ++result.castleFootprintCells;
         }
         for (const MapPlanMarker& marker : plan.markers) {
             if (marker.kind == "gate") {
@@ -533,7 +555,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
                     const int nx = marker.x + dx[static_cast<std::size_t>(direction)];
                     const int ny = marker.y + dy[static_cast<std::size_t>(direction)];
                     if (InBounds(nx, ny, plan.width, plan.depth) &&
-                        IsWater(plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))])) adjacentWater = true;
+                        IsWater(plan.type, plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))])) adjacentWater = true;
                 }
                 if (!adjacentWater) ++result.castleInvalidWaterCrossings;
             }
@@ -546,7 +568,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
                 if (!InBounds(nx, ny, plan.width, plan.depth)) continue;
                 const std::uint8_t biome = plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))];
                 adjacentWalkable = adjacentWalkable || IsWalkable(plan.type, biome);
-                adjacentWater = adjacentWater || IsWater(biome);
+                adjacentWater = adjacentWater || IsWater(plan.type, biome);
             }
             if (marker.kind == "entrance" && plan.outerWallDefenseStrength >= 1.5 && !adjacentWater) {
                 for (int oy = -3; oy <= 3 && !adjacentWater; ++oy) {
@@ -555,7 +577,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
                         const int nx = marker.x + ox;
                         const int ny = marker.y + oy;
                         if (InBounds(nx, ny, plan.width, plan.depth) &&
-                            IsWater(plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))])) {
+                            IsWater(plan.type, plan.biomes[static_cast<std::size_t>(CellIndex(nx, ny, plan.width))])) {
                             adjacentWater = true;
                             break;
                         }
@@ -705,7 +727,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
             for (const auto& region : occupiedRegions) {
                 for (int y = region.y0; y <= region.y1; ++y) for (int x = region.x0; x <= region.x1; ++x) addUse(x, y);
             }
-            for (int i = 0; i < total; ++i) if (IsRoadLike(plan.biomes[i])) addUse(i % plan.width, i / plan.width);
+            for (int i = 0; i < total; ++i) if (IsRoadLike(plan.type, plan.biomes[i])) addUse(i % plan.width, i / plan.width);
             const int useRadius = std::max(4, std::min(plan.width, plan.depth) / 15);
             while (!uses.empty()) {
                 const int i = uses.front(); uses.pop();
@@ -853,6 +875,48 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
     if (plan.type == "world" && (result.landRatio < 0.35 || result.landRatio > 0.70)) {
         addIssue("world land ratio is outside [35%, 70%]");
     }
+    if (plan.type == "canyon") {
+        if (result.largestWalkableComponentRatio < 0.98) {
+            addIssue("canyon walkable area is less than 98% connected");
+        }
+        int boundaryCells = 0;
+        for (const auto& side : {"northBoundary", "southBoundary"}) {
+            const auto mode = plan.resolvedParams.find(side);
+            if (mode == plan.resolvedParams.end() || (mode->second != 1 && mode->second != 3)) continue;
+            const bool north = mode->first == "northBoundary";
+            if (!north && mode->second == 3) continue;
+            const auto expected = CanyonBiomeId(mode->second == 1 ? CanyonBiome::Hole : CanyonBiome::Cliff);
+            for (int x=0; x<plan.width; ++x) {
+                for (int d=0; d<plan.depth/2; ++d) {
+                    const int y = north ? d : plan.depth-1-d;
+                    if (plan.biomes[y*plan.width+x] != expected) break;
+                    ++boundaryCells;
+                }
+            }
+        }
+        if (result.walkableCells + result.waterCells + boundaryCells != total)
+            addIssue("unassigned canyon surface between cells");
+        if (!corridorCells || corridorCells == floorCells)
+            addIssue("missing canyon trail or side terrain");
+        bool invertedFloor = false, invertedWater = false;
+        for (int x = 0; x < plan.width; ++x) {
+            int floor = 5, water = 3;
+            for (int i = x; i < total; i += plan.width) {
+                const auto b = plan.biomes[i];
+                if (IsFloor(plan.type,b)) {
+                    const int level = b / 2 + 1;
+                    invertedFloor |= level > floor;
+                    floor = level;
+                } else if (IsWater(plan.type,b)) {
+                    const int level = b - CanyonBiomeId(CanyonBiome::RiverLv1) + 1;
+                    invertedWater |= level > water;
+                    water = level;
+                }
+            }
+        }
+        if (invertedFloor) addIssue("canyon floor rises toward the south");
+        if (invertedWater) addIssue("canyon river rises toward the south");
+    }
     if (plan.type == "cave") {
         if (result.largestWalkableComponentRatio < 0.95) {
             addIssue("cave floor is not at least 95% connected");
@@ -895,7 +959,7 @@ MapQualityMetrics EvaluateMapQuality(const MapPlan& plan) {
             ++mapExits;
             if (!InBounds(marker.x, marker.y, plan.width, plan.depth) ||
                 (marker.x != 0 && marker.y != 0 && marker.x != plan.width - 1 && marker.y != plan.depth - 1) ||
-                !IsRoadLike(plan.biomes[CellIndex(marker.x, marker.y, plan.width)])) addIssue("map exit is not on a road at the image edge");
+                !IsRoadLike(plan.type, plan.biomes[CellIndex(marker.x, marker.y, plan.width)])) addIssue("map exit is not on a road at the image edge");
         }
         if (mapExits < 2) addIssue("settlement needs at least two map-edge road exits");
         if (result.townBuildingCount < 4) addIssue(village ? "village has fewer than four buildings" : "town has fewer than four buildings");

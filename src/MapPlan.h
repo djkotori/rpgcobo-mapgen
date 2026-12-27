@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct MapPlanMarker {
@@ -113,6 +114,7 @@ struct MapPlan {
     std::vector<MapPlanRegion> regions;
     double qualityScore = 0.0;
     std::string selectionReason;
+    std::unordered_map<std::string, double> resolvedParams;
 
     void Reset(int w, int d, std::uint32_t s, const std::string& mapType) {
         width = w;
@@ -151,5 +153,6 @@ struct MapPlan {
         regions.clear();
         qualityScore = 0.0;
         selectionReason.clear();
+        resolvedParams.clear();
     }
 };
