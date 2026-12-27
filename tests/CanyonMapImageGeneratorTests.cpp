@@ -368,6 +368,82 @@ void TestDenseCellFloorBalance() {
     }
 }
 
+void TestCellGroupFrequency() {
+    auto params=BasicParams(1);
+    params.width=params.depth=200;
+    params.extra["cellularFrequency"]=.046;
+    params.extra["minLevel"]=1;
+    params.extra["maxLevel"]=5;
+    params.extra["cliffDetailWeight"]=0;
+    int previous=0;
+    std::size_t cells=0;
+    for (double frequency : {.5,1.,2.}) {
+        params.extra["cellGroupFrequency"]=frequency;
+        const auto plan=Generate(params);
+        if (!cells) cells=plan.regions.size();
+        Require(plan.regions.size()==cells,"group frequency changed the cell partition");
+        Require(EvaluateMapQuality(plan).Passed(),"grouped terrain violates canyon invariants");
+        // Count connected terraces independently of the generator's cell graph.
+        auto grid=plan.biomes;
+        for (const auto& m:plan.markers) {
+            const int i=m.y*plan.width+m.x;
+            grid[i]=grid[i+1]=grid[i-1];
+        }
+        int groups=0;
+        for (int i=0; i<40000; ++i) {
+            if (grid[i]==255) continue;
+            const int level=grid[i]/2;
+            ++groups;
+            std::vector<int> pending{i};
+            grid[i]=255;
+            while (!pending.empty()) {
+                const int j=pending.back();
+                pending.pop_back();
+                for (int k : {j-200,j+200,j-1,j+1}) {
+                    if (k<0 || k>=40000 || std::abs(k%200-j%200)>1 || grid[k]/2!=level) continue;
+                    grid[k]=255;
+                    pending.push_back(k);
+                }
+            }
+        }
+        Require(groups>previous,"higher group frequency must split the reference terrain");
+        Require(plan.selectionReason.find("groups="+std::to_string(groups)+",")!=std::string::npos,
+                "reported group count differs from terrain");
+        previous=groups;
+    }
+    params.extra["minLevel"]=params.extra["maxLevel"]=2;
+    const auto flat=Generate(params);
+    Require(flat.selectionReason.find("groups=1,")!=std::string::npos,"single level must remain flat");
+}
+
+void TestGroupElevationBalance() {
+    constexpr int samples = 16;
+    double drift = 0;
+    for (int seed=0; seed<samples; ++seed) {
+        auto params = BasicParams(seed);
+        params.width = params.depth = 160;
+        params.extra["cellularFrequency"] = .098;
+        params.extra["northHighBias"] = .53;
+        const auto meanStepY = [&](double frequency) {
+            params.extra["cellGroupFrequency"] = frequency;
+            const auto plan = Generate(params);
+            int steps = 0, sumY = 0;
+            for (int i=plan.width; i<plan.width*plan.depth; ++i) {
+                const auto north = plan.biomes[i-plan.width], south = plan.biomes[i];
+                if (north>=10 || south>=10 || north/2==south/2) continue;
+                Require(north/2>south/2,"group refinement inverted a terrace");
+                ++steps;
+                sumY += i/plan.width;
+            }
+            Require(steps>0,"missing elevation breaks on dense map");
+            return double(sumY)/(steps*plan.depth);
+        };
+        const double baseline = meanStepY(1.);
+        drift += meanStepY(2.)-baseline;
+    }
+    Require(std::abs(drift/samples)<.06,"group refinement systematically shifts terrace boundaries");
+}
+
 void TestRandomDefaultsAreReproducible() {
     MapGenParams params;
     params.width = 160;
@@ -398,6 +474,8 @@ int main() {
         TestDetailWidth();
         TestBridges();
         TestDenseCellFloorBalance();
+        TestCellGroupFrequency();
+        TestGroupElevationBalance();
         return 0;
     } catch (const std::exception& exception) {
         std::cerr << exception.what() << '\n';

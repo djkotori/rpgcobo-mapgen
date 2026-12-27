@@ -34,6 +34,7 @@ constexpr Range ranges[] = {
     {"cellularOctaves", 2, 3, 1, 4, true},
     {"minLevel", 1, 2, 1, 3, true}, {"maxLevel", 4, 5, 2, 5, true},
     {"northHighBias", .7, .96, 0, 1},
+    {"cellGroupFrequency", .95, 1.05, .5, 2},
     {"horizontalGroupRate", .55, .82, 0, 1}, {"verticalGroupRate", .10, .28, 0, 1},
     {"centerValleyRate", .2, .5, 0, 1},
     {"roomMinArea", 48, 84, 4, 4096, true},
@@ -169,7 +170,17 @@ struct Canyon {
         });
     }
 
-    void terraces() {
+    int groupCount(const Grid& heights) const {
+        int count = static_cast<int>(cells.size());
+        Sets groups(count);
+        for (const auto& [pair,line] : borders) {
+            const auto [a,b] = pair;
+            if (heights[a]==heights[b] && groups.join(a,b)) --count;
+        }
+        return count;
+    }
+
+    int terraces() {
         const int lo = integer("minLevel"), hi = integer("maxLevel");
         for (auto& c : cells) {
             const double north = 1.0 - (c.y+.5)/h;
@@ -191,18 +202,78 @@ struct Canyon {
         std::vector<Grid> above(cells.size());
         for (int i = w; i < n; ++i) if (owner[i] != owner[i-w])
             above[owner[i]].push_back(owner[i-w]);
-        for (int lv = hi; lv > lo; --lv) {
-            Grid pending;
-            for (int a = 0; a < int(cells.size()); ++a) if (cells[a].level == lv) pending.push_back(a);
-            while (!pending.empty()) {
-                int a = pending.back();
-                pending.pop_back();
-                for (int b : above[a]) if (cells[b].level < lv) {
-                    cells[b].level = lv;
-                    pending.push_back(b);
+        auto order = [&](Grid& heights, const std::vector<Grid>& links, int direction) {
+            const int start = direction>0 ? hi : lo;
+            const int end = direction>0 ? lo : hi;
+            for (int lv=start; lv!=end; lv-=direction) {
+                Grid pending;
+                for (int a = 0; a < int(cells.size()); ++a) if (heights[a] == lv) pending.push_back(a);
+                while (!pending.empty()) {
+                    int a = pending.back();
+                    pending.pop_back();
+                    for (int b : links[a]) if (direction*(lv-heights[b])>0) {
+                        heights[b] = lv;
+                        pending.push_back(b);
+                    }
                 }
             }
+        };
+        Grid base;
+        for (const auto& c : cells) base.push_back(c.level);
+        order(base,above,1);
+        Grid best = base;
+        const double frequency = p("cellGroupFrequency");
+        const int count = groupCount(base);
+        const int target = std::clamp(int(std::round(count*frequency)),std::min(2,count),int(cells.size()));
+        std::vector<Grid> below;
+        if (target>count) {
+            below.resize(cells.size());
+            for (int a=0; a<int(cells.size()); ++a)
+                for (int b : above[a]) below[b].push_back(a);
         }
+        int achieved = count;
+        const int trials = target==count ? 0 : (target<count ? (1<<(hi-lo)) : 16);
+        int bestChange = 0;
+        // Compare only ordered layouts: enforcing north-high can reconnect split groups.
+        for (int trial=0; trial<trials; ++trial) {
+            Grid candidate = base;
+            if (target<count) {
+                // Each bit retains one of the at most four elevation breaks.
+                if (!trial) continue;
+                Grid bands{0};
+                for (int lv=lo; lv<hi; ++lv)
+                    bands.push_back(bands.back()+((trial>>(lv-lo))&1));
+                for (int& lv : candidate)
+                    lv = lo+int(std::round(double(bands[lv-lo])*(hi-lo)/bands.back()));
+            } else {
+                const double amplitude = .55 + .10*trial;
+                for (int i=0; i<int(cells.size()); ++i) {
+                    const int offset = int(std::round(amplitude*(2*random(i,trial,32)-1)));
+                    candidate[i] = std::clamp(base[i]+offset,lo,hi);
+                }
+                // Both envelopes are north-high. Their midpoint avoids spreading
+                // every positive perturbation northward while erasing negative ones.
+                Grid lower = candidate;
+                order(candidate,above,1);
+                order(lower,below,-1);
+                const int roundUp = trial%2;
+                for (int i=0; i<int(cells.size()); ++i)
+                    candidate[i] = (candidate[i]+lower[i]+roundUp)/2;
+            }
+            const int groups = groupCount(candidate);
+            if (groups<std::min(2,count)) continue;
+            int change = 0;
+            for (int i=0; i<int(cells.size()); ++i)
+                change += cells[i].area*std::abs(candidate[i]-base[i]);
+            if (std::make_pair(std::abs(groups-target),change) <
+                std::make_pair(std::abs(achieved-target),bestChange)) {
+                best = std::move(candidate);
+                achieved = groups;
+                bestChange = change;
+            }
+        }
+        for (int i=0; i<int(cells.size()); ++i) cells[i].level=best[i];
+        return achieved;
     }
 
     // Dijkstra runs only on the two pixels straddling a shared Voronoi edge.
@@ -747,7 +818,7 @@ bool CanyonMapImageGenerator::Generate(MapPlan& plan, std::string& error) {
     for (int trial=0; trial<options.at("generationRetries"); ++trial) {
         Canyon map(w,h,params_.seed+trial*0x9e3779b9u,options);
         map.partition();
-        map.terraces();
+        const int groups = map.terraces();
         if (wet && !map.rivers()) continue;
         map.boundary(true);
         map.boundary(false);
@@ -763,7 +834,8 @@ bool CanyonMapImageGenerator::Generate(MapPlan& plan, std::string& error) {
         map.paint(plan);
         if (wet) map.crossings(plan);
         map.detailCliffs(plan);
-        plan.selectionReason="cells="+std::to_string(plan.regions.size())+", attempt="+std::to_string(trial);
+        plan.selectionReason="cells="+std::to_string(plan.regions.size())+", groups="+std::to_string(groups)+
+            ", attempt="+std::to_string(trial);
         return true;
     }
     error="No north-south shared cell edge route; increase cellularFrequency or disable rivers.";
