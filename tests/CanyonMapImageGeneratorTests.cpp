@@ -444,6 +444,248 @@ void TestGroupElevationBalance() {
     Require(std::abs(drift/samples)<.06,"group refinement systematically shifts terrace boundaries");
 }
 
+void TestNorthGradient() {
+    constexpr int samples = 8;
+    double bend[5] = {}, slope[3] = {};
+    constexpr double curves[] = {-1.,-.3,0.,.3,1.};
+    for (int seed=0; seed<samples; ++seed) {
+        auto params = BasicParams(seed);
+        params.width = params.depth = 200;
+        params.extra["cellularFrequency"] = .098;
+        params.extra["cellGroupFrequency"] = 1;
+        params.extra["centerValleyRate"] = 0;
+        params.extra["minLevel"] = 1;
+        params.extra["maxLevel"] = 5;
+        auto terrain = [&](double bias, double curve) {
+            params.extra["northHighBias"] = bias;
+            params.extra["northHighCurvature"] = curve;
+            return Generate(params);
+        };
+        for (int k=0; k<5; ++k) {
+            const auto curved = terrain(1.,curves[k]);
+            int floors=0, highest=0, middle=0, middleY=0;
+            for (int i=0; i<200*200; ++i) {
+                const int x=i%200;
+                // Equal areas: middle 20% vs both outer 10%, north vs south 20%.
+                if (curved.biomes[i]<10) {
+                    const int level=curved.biomes[i]/2+1;
+                    ++floors;
+                    if (level==5) ++highest;
+                    if (level==3) {
+                        ++middle;
+                        middleY+=i/200;
+                    }
+                    const int weight = x>=80 && x<120 ? 1 : (x<20 || x>=180 ? -1 : 0);
+                    bend[k] += weight*(curved.biomes[i]/2);
+                }
+            }
+            if (curves[k]!=0.) {
+                Require(highest>.12*floors && highest<.28*floors,
+                        "curvature unbalanced the highest terrace");
+                Require(middle>.1*floors && std::abs(double(middleY)/middle-99.5)<20,
+                        "curvature moved the middle terrace away from the map center");
+            }
+        }
+        for (int k=0; k<3; ++k) {
+            const auto linear = terrain(.5*k,0.);
+            for (int i=0; i<200*200; ++i) {
+                const int y=i/200;
+                if (linear.biomes[i]<10)
+                    slope[k] += (y<40 ? 1 : (y>=160 ? -1 : 0))*(linear.biomes[i]/2);
+            }
+        }
+        Require(terrain(0.,-1.).biomes==terrain(0.,1.).biomes,"zero bias must ignore curvature");
+    }
+    const double area = samples*40*200;
+    Require(bend[1]<-.3*area && std::abs(bend[2])<.2*area && bend[3]>.3*area,
+            "curvature must lower or raise the center relative to the sides");
+    Require(bend[0]<1.3*bend[1] && bend[4]>1.3*bend[3],
+            "curvature must continue strengthening beyond the circular gradient");
+    Require(slope[0]+.5*area<slope[1] && slope[1]+.5*area<slope[2],
+            "northHighBias must control the actual north-south elevation difference");
+}
+
+void TestMountainFoothills() {
+    for (int seed=0; seed<12; ++seed) {
+        auto params=BasicParams(seed);
+        params.extra["northHighCurvature"]=1;
+        params.extra["northHighBias"]=seed%2 ? .8 : 1.;
+        params.extra["cellularFrequency"]=seed%3 ? .098 : .022;
+        params.extra["cellGroupFrequency"]=seed%2 ? 2 : 1;
+        params.extra["centerValleyRate"]=0;
+        const int lo=seed%2+1;
+        params.extra["minLevel"]=lo;
+        params.extra["maxLevel"]=5;
+        const auto plan=Generate(params);
+        for (int y=0; y<plan.depth; ++y) for (int x=0; x<plan.width; ++x) {
+            if (x>=5 && x<plan.width-5 && y<plan.depth-8) continue;
+            Require(plan.biomes[y*plan.width+x]/2==lo-1,
+                    "minimum level must wrap around both mountain sides up to the north edge");
+        }
+        Require(plan.biomes[plan.width/2]/2>lo-1,"mountain center must rise above its foothills");
+        Require(EvaluateMapQuality(plan).Passed(),"invalid mountain terrain");
+    }
+}
+
+void TestWrappedLevels() {
+    for (int sign : {-1,1}) for (int seed=0; seed<6; ++seed) {
+        auto params=BasicParams(seed);
+        params.extra["northHighCurvature"]=sign;
+        params.extra["northHighBias"]=seed%2 ? .8 : 1.;
+        params.extra["cellularFrequency"]=seed%2 ? .022 : .065;
+        params.extra["cellGroupFrequency"]=seed%3==0 ? .5 : seed%3;
+        const int lo=seed==5 ? 2 : 1, hi=seed==5 ? 4 : 5;
+        params.extra["minLevel"]=lo;
+        params.extra["maxLevel"]=hi;
+        const auto plan=Generate(params);
+        const int w=plan.width, n=w*plan.depth, row=sign>0 ? 0 : n-w;
+        auto grid=plan.biomes;
+        for (const auto& m : plan.markers) {
+            const int i=m.y*w+m.x;
+            grid[i]=grid[i+1]=grid[i-1];
+        }
+        int left=0;
+        for (int k=0; k<=hi-lo; ++k) {
+            const int level=(sign>0 ? lo+k : hi-k)-1;
+            const int start=left;
+            while (left<w/2 && grid[row+left]/2==level) {
+                Require(grid[row+w-1-left]/2==level,"asymmetric wrap at map edge");
+                ++left;
+            }
+            Require(left>start,"missing wrapped level on the open edge");
+            std::vector<int> pending{row+start};
+            grid[row+start]=255;
+            while (!pending.empty()) {
+                const int i=pending.back();
+                pending.pop_back();
+                for (int j : {i-w,i+w,i-1,i+1}) {
+                    if (j<0 || j>=n || std::abs(j%w-i%w)>1 || grid[j]/2!=level) continue;
+                    grid[j]=255;
+                    pending.push_back(j);
+                }
+            }
+            Require(grid[row+w-1-start]==255,"wrapped terrace disconnected between sides");
+        }
+        Require(left==w/2,"unexpected level at the center of the open edge");
+    }
+}
+
+void TestIntermediateCurvature() {
+    auto params=BasicParams(1628512);
+    params.width=params.depth=160;
+    params.extra["cellularFrequency"]=.065;
+    params.extra["cellGroupFrequency"]=1.65;
+    params.extra["northHighBias"]=.9;
+    params.extra["centerValleyRate"]=1;
+    params.extra["minLevel"]=1;
+    params.extra["maxLevel"]=5;
+    for (int sign : {-1,1}) {
+        auto contrast=[&](double strength,int expectedBands) {
+            params.extra["northHighCurvature"]=sign*strength;
+            const auto plan=Generate(params);
+            const int w=plan.width, row=sign>0 ? 0 : w*(plan.depth-1);
+            auto grid=plan.biomes;
+            for (const auto& m : plan.markers) {
+                const int i=m.y*w+m.x;
+                grid[i]=grid[i+1]=grid[i-1];
+            }
+            int delta=0;
+            for (int i=0; i<w*plan.depth; ++i) {
+                const int x=i%w;
+                const int weight=x>=64 && x<96 ? 1 : (x<16 || x>=144 ? -1 : 0);
+                delta+=weight*(grid[i]/2);
+            }
+            int bands=0;
+            for (int x=0; x<w/2; ++x) {
+                const int start=row+x;
+                if (grid[start]==255) continue;
+                const int level=grid[start]/2;
+                std::vector<int> pending{start};
+                grid[start]=255;
+                bool connected=false;
+                while (!pending.empty()) {
+                    const int i=pending.back();
+                    pending.pop_back();
+                    if (i>=row+w/2 && i<row+w) connected=true;
+                    for (int j : {i-w,i+w,i-1,i+1}) {
+                        if (j<0 || j>=w*plan.depth || std::abs(i%w-j%w)>1 || grid[j]/2!=level) continue;
+                        grid[j]=255;
+                        pending.push_back(j);
+                    }
+                }
+                if (connected) ++bands;
+            }
+            Require(bands==expectedBands,"intermediate curvature lost a connected wrap");
+            return sign*double(delta)/(32*plan.depth);
+        };
+        const double mild=contrast(.7,3), strong=contrast(.9,4);
+        Require(mild>.6 && strong>mild+.15,"curvature must progressively bend both slopes");
+        Require(std::abs(contrast(.81,4)-contrast(.79,4))<.35 &&
+                std::abs(contrast(.91,4)-contrast(.89,4))<.35,
+                "abrupt intermediate curvature change");
+    }
+}
+
+void TestNarrowContourTips() {
+    for (int seed : {1,2,3,4}) {
+        auto params=BasicParams(seed);
+        params.width=params.depth=160;
+        params.extra["cellularFrequency"]=.065;
+        params.extra["cellGroupFrequency"]=1.65;
+        params.extra["northHighBias"]=.9;
+        params.extra["cliffDetailWeight"]=.75;
+        params.extra["minLevel"]=1;
+        params.extra["maxLevel"]=5;
+        for (double curve : {-.9,.7,.9,1.}) {
+            params.extra["northHighCurvature"]=curve;
+            const auto plan=Generate(params);
+            auto grid=plan.biomes;
+            for (const auto& m : plan.markers) {
+                const int i=m.y*plan.width+m.x;
+                grid[i]=grid[i+1]=grid[i-1];
+            }
+            for (int level=1; level<5; ++level) {
+                std::vector<int> depth(plan.width);
+                for (int i=0; i<plan.width*plan.depth; ++i)
+                    depth[i%plan.width]+=grid[i]/2>=level;
+                for (int x=1; x<plan.width-1; ++x) {
+                    int low=depth[x], high=depth[x];
+                    for (int j=x; j<x+4 && j+1<plan.width; ++j) {
+                        low=std::min(low,depth[j]);
+                        high=std::max(high,depth[j]);
+                        Require(low-std::max(depth[x-1],depth[j+1])<6 &&
+                                std::min(depth[x-1],depth[j+1])-high<6,
+                                "long narrow finger or slot on curved terrace");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void TestMountainCellEdges() {
+    auto params=BasicParams(1628512);
+    params.width=params.depth=160;
+    params.extra["cellularFrequency"]=.0625;
+    params.extra["cellularJitter"]=0;
+    params.extra["northHighCurvature"]=1;
+    params.extra["northHighBias"]=1;
+    params.extra["cliffDetailWeight"]=0;
+    params.extra["minLevel"]=1;
+    params.extra["maxLevel"]=5;
+    const auto plan=Generate(params);
+    int contacts=0;
+    for (int i=plan.width; i<plan.width*plan.depth; ++i) {
+        const auto a=plan.biomes[i-plan.width], b=plan.biomes[i];
+        if (a>=10 || a<2 || b>=2) continue;
+        // Without jitter, the 16px lattice changes owners at 8 or 9 modulo 16.
+        const int y=i/plan.width;
+        Require(y%16==8 || y%16==9,"mountain foothill cut through a cellular face");
+        ++contacts;
+    }
+    Require(contacts>plan.width/2,"missing mountain foothill contacts");
+}
+
 void TestRandomDefaultsAreReproducible() {
     MapGenParams params;
     params.width = 160;
@@ -476,6 +718,12 @@ int main() {
         TestDenseCellFloorBalance();
         TestCellGroupFrequency();
         TestGroupElevationBalance();
+        TestNorthGradient();
+        TestMountainFoothills();
+        TestWrappedLevels();
+        TestIntermediateCurvature();
+        TestNarrowContourTips();
+        TestMountainCellEdges();
         return 0;
     } catch (const std::exception& exception) {
         std::cerr << exception.what() << '\n';

@@ -34,6 +34,7 @@ constexpr Range ranges[] = {
     {"cellularOctaves", 2, 3, 1, 4, true},
     {"minLevel", 1, 2, 1, 3, true}, {"maxLevel", 4, 5, 2, 5, true},
     {"northHighBias", .7, .96, 0, 1},
+    {"northHighCurvature", -.25, .25, -1, 1},
     {"cellGroupFrequency", .95, 1.05, .5, 2},
     {"horizontalGroupRate", .55, .82, 0, 1}, {"verticalGroupRate", .10, .28, 0, 1},
     {"centerValleyRate", .2, .5, 0, 1},
@@ -79,6 +80,8 @@ struct Canyon {
     const Seed seed;
     const Options& params;
     Grid owner, edge, water, rim, rowLevel;
+    Grid wrappedLevels;
+    bool hasWrap=false;
     std::vector<Cell> cells;
     std::map<std::pair<int,int>, Grid> borders;
     std::vector<double> path;
@@ -104,6 +107,110 @@ struct Canyon {
         if (i < n-w) visit(i+w);
     }
 
+    Grid splitWrappedBands(Grid& area, const Grid& straight, double strength) {
+        const double curve=p("northHighCurvature");
+        const int lo=integer("minLevel"), hi=integer("maxLevel"), breaks=hi-lo;
+        // Work from the open end of the nested bands. Reflect both depth
+        // and elevation for a valley so the ordering remains north-high.
+        auto pixel=[&](int x,int y) { return (curve>0 ? y : h-1-y)*w+x; };
+        Grid band(n,curve>0 ? lo : hi), outer(w,h);
+        const double spacing=std::min(1.,strength*3);
+        const int gap=std::max(1,int(std::round(spacing*std::max(4,h/24))));
+        const int margin=int(std::round(spacing*(h/16)));
+        for (int k=0; k<breaks; ++k) {
+            const double t=double(k)/breaks;
+            const double radius=.46-.31*t+.42*(1-strength);
+            std::vector<double> targets(w);
+            double sum=0;
+            for (int x=0; x<w; ++x) {
+                const double dx=(x+.5)/w-.5;
+                if (std::abs(dx)>=radius) {
+                    hasWrap=true;
+                    continue;
+                }
+                int start=0;
+                while (start<h && !straight.empty() &&
+                       (curve>0 ? straight[pixel(x,start)]>lo+k : straight[pixel(x,start)]<hi-k))
+                    ++start;
+                const double u=dx/radius;
+                const double variation=.055+.16*(1-p("northHighBias"));
+                const double dip=valley ? .12*std::max(0.,1-4*std::abs(dx)) : 0.;
+                const double depth=.16+(.76-.68*t)*std::sqrt(1-u*u*u*u)
+                    +variation*noise(x,k*47,24,83)+(curve>0 ? -dip : dip);
+                // Move the actual break, not the integer levels on either side.
+                // Pull the flanks back progressively before they reach the edge.
+                const double bend=strength*(1-strength)*(1-4*u*u);
+                targets[x]=(1-strength)*start+(strength*depth+.36*bend)*h;
+                sum+=targets[x];
+            }
+            // Center intermediate contours without changing either endpoint.
+            const double evenDepth=double(h)*(breaks-k)/(breaks+1);
+            const double correction=(evenDepth-sum/w)*4*strength*(1-strength);
+            Grid limit(w), caps(w);
+            int begin=w, end=0;
+            for (int x=0; x<w; ++x) {
+                if (std::abs((x+.5)/w-.5)>=radius) continue;
+                begin=std::min(begin,x);
+                end=x+1;
+                const int left=std::max(0,x-1), right=std::min(w-1,x+1);
+                // Adjacent columns must overlap on the surrounding terrace.
+                const int cap=std::min({outer[left],outer[x],outer[right]})-(k ? gap : margin);
+                caps[x]=cap;
+                const int first=(breaks-k)*gap;
+                const double target=targets[x]+correction;
+                int best=0;
+                for (int y=first; y<=cap && y<h; ++y) {
+                    if (owner[pixel(x,y)]==owner[pixel(x,y-1)]) continue;
+                    if (!best || std::abs(y-target)<std::abs(best-target)) best=y;
+                }
+                // A sparse cell can span several bands. Subdivide only if
+                // no shared edge leaves room for the remaining terraces.
+                if (!best) best=std::clamp(int(std::round(target/gap))*gap,first,cap);
+                limit[x]=best;
+            }
+            // Close then open the depth profile. Min/max retain stepped cell
+            // edges while removing both fingers and slots under five columns.
+            Grid scratch(w);
+            for (bool minimum : {false,true,true,false}) {
+                for (int x=begin; x<end; ++x) {
+                    int value=limit[x];
+                    for (int j=std::max(begin,x-2); j<std::min(end,x+3); ++j)
+                        value=minimum ? std::min(value,limit[j]) : std::max(value,limit[j]);
+                    // Cap after closing: the overlap constraint can itself
+                    // leave a narrow finger, removed by the following opening.
+                    scratch[x]=minimum ? std::min(value,caps[x]) : value;
+                }
+                limit.swap(scratch);
+            }
+            for (int x=begin; x<end; ++x) {
+                limit[x]=std::min(limit[x],caps[x]);
+                for (int y=0; y<limit[x]; ++y) band[pixel(x,y)]+=curve>0 ? 1 : -1;
+            }
+            outer.swap(limit);
+        }
+        Grid pieces(n,-1), pending, levels;
+        area.clear();
+        for (int i=0; i<n; ++i) if (pieces[i]<0) {
+            pending.push_back(i);
+            pieces[i]=static_cast<int>(area.size());
+            area.push_back(0);
+            levels.push_back(band[i]);
+            while (!pending.empty()) {
+                const int a=pending.back();
+                pending.pop_back();
+                ++area.back();
+                neighbors(a,[&](int b) {
+                    if (pieces[b]<0 && owner[b]==owner[a] && band[b]==band[a]) {
+                        pieces[b]=pieces[a];
+                        pending.push_back(b);
+                    }
+                });
+            }
+        }
+        owner.swap(pieces);
+        return levels;
+    }
+
     void partition() {
         const double frequency = p("cellularFrequency"), jitter = p("cellularJitter");
         const int cols = int(w * frequency) + 6, rows = int(h * frequency) + 6;
@@ -125,7 +232,29 @@ struct Canyon {
                 }
             ++area[owner[i]];
         }
-        // Absorb clipped slivers into their longest larger neighbor; never erode a cell.
+        const double strength=std::abs(p("northHighCurvature"))*std::min(1.,p("northHighBias")/.25);
+        Grid bands;
+        if (strength>0 && integer("minLevel")!=integer("maxLevel")) {
+            Grid straight;
+            if (strength<1) {
+                Grid raw=owner;
+                buildCells(area,{});
+                const Grid levels=straightLevels(contactsAbove());
+                straight.reserve(n);
+                for (int a : owner) straight.push_back(levels[a]);
+                owner.swap(raw);
+                cells.clear();
+                borders.clear();
+                std::fill(edge.begin(),edge.end(),0);
+            }
+            bands=splitWrappedBands(area,straight,strength);
+        }
+        buildCells(area,bands);
+    }
+
+    void buildCells(const Grid& area, const Grid& bands) {
+        const double frequency=p("cellularFrequency");
+        // Absorb clipped slivers into their longest larger neighbor on the same slope.
         std::vector<std::map<int,int>> shared(area.size());
         for (int i = 0; i < n; ++i) neighbors(i, [&](int j) {
             if (owner[i] != owner[j]) ++shared[owner[i]][owner[j]];
@@ -134,7 +263,8 @@ struct Canyon {
         const int minimum = std::min(integer("roomMinArea"), std::max(4, int(.32/(frequency*frequency))));
         for (int a = 0; a < int(area.size()); ++a) if (area[a] < minimum) {
             int best = 0;
-            for (auto [b,len] : shared[a]) if (area[b] > area[a] && len > best) {
+            for (auto [b,len] : shared[a]) if (area[b] > area[a] && len > best &&
+                    (bands.empty() || bands[a]==bands[b])) {
                 groups.parent[a] = b;
                 best = len;
             }
@@ -144,6 +274,7 @@ struct Canyon {
             const int root = groups.root(owner[i]);
             if (ids[root] < 0) {
                 ids[root] = static_cast<int>(cells.size());
+                if (!bands.empty()) wrappedLevels.push_back(bands[root]);
                 cells.emplace_back();
                 auto& r = cells.back().bounds;
                 r.kind = "canyon_room";
@@ -170,21 +301,39 @@ struct Canyon {
         });
     }
 
-    int groupCount(const Grid& heights) const {
+    int groupCount(const Grid& heights, bool checkWrap=false) const {
         int count = static_cast<int>(cells.size());
         Sets groups(count);
         for (const auto& [pair,line] : borders) {
             const auto [a,b] = pair;
             if (heights[a]==heights[b] && groups.join(a,b)) --count;
         }
+        if (checkWrap) {
+            const int row=p("northHighCurvature")>0 ? 0 : n-w;
+            std::array<int,6> roots;
+            roots.fill(-1);
+            for (int x=0; x<w; ++x) {
+                const int a=owner[row+x], level=wrappedLevels[a];
+                if (heights[a]!=level) return 0;
+                int& root=roots[level];
+                if (root<0) root=groups.root(a);
+                if (root!=groups.root(a)) return 0;
+            }
+            for (int x=0; x<w; ++x) {
+                const int a=owner[n-w-row+x];
+                if (heights[a]!=wrappedLevels[a]) return 0;
+            }
+        }
         return count;
     }
 
-    int terraces() {
+    Grid straightLevels(const std::vector<Grid>& above) {
         const int lo = integer("minLevel"), hi = integer("maxLevel");
+        const double bias = p("northHighBias");
         for (auto& c : cells) {
-            const double north = 1.0 - (c.y+.5)/h;
-            const double relief = noise(c.x,c.y,55,31) * (1-p("northHighBias")) * .32;
+            const double gradient = 1-(c.y+.5)/h;
+            const double north = .5 + bias*(gradient-.5);
+            const double relief = noise(c.x,c.y,55,31) * (1-bias) * .6;
             const double dip = valley ? .22 * std::max(0., 1-std::abs(2.*c.x/w-1)*2) : 0.;
             c.level = std::clamp(lo + int((north+relief-dip)*(hi-lo+1)), lo, hi);
         }
@@ -194,45 +343,71 @@ struct Canyon {
             auto& v = cells[b];
             const bool across = std::abs(u.x-v.x) > std::abs(u.y-v.y);
             if (line.size() < 5 || std::abs(u.level-v.level) != 1) continue;
-            if (random(a,b,4) < (across ? p("horizontalGroupRate") : p("verticalGroupRate")) &&
-                std::abs(u.y-v.y) < h*.6/(hi-lo+1))
+            const double rate = across ? p("horizontalGroupRate") : p("verticalGroupRate");
+            if (random(a,b,4) < rate &&
+                std::abs(u.y-v.y) < h*.6/(hi-lo+1)) {
                 v.level = u.level;
+            }
         }
+        Grid base;
+        for (const auto& c : cells) base.push_back(c.level);
+        order(base,above,1);
+        return base;
+    }
+
+    std::vector<Grid> contactsAbove() const {
         // Enforce the north/south partial order on actual pixel contacts, not box centers.
         std::vector<Grid> above(cells.size());
         for (int i = w; i < n; ++i) if (owner[i] != owner[i-w])
             above[owner[i]].push_back(owner[i-w]);
-        auto order = [&](Grid& heights, const std::vector<Grid>& links, int direction) {
-            const int start = direction>0 ? hi : lo;
-            const int end = direction>0 ? lo : hi;
-            for (int lv=start; lv!=end; lv-=direction) {
-                Grid pending;
-                for (int a = 0; a < int(cells.size()); ++a) if (heights[a] == lv) pending.push_back(a);
-                while (!pending.empty()) {
-                    int a = pending.back();
-                    pending.pop_back();
-                    for (int b : links[a]) if (direction*(lv-heights[b])>0) {
-                        heights[b] = lv;
-                        pending.push_back(b);
-                    }
+        return above;
+    }
+
+    void order(Grid& heights, const std::vector<Grid>& links, int direction) const {
+        const int lo=integer("minLevel"), hi=integer("maxLevel");
+        const int start = direction>0 ? hi : lo;
+        const int end = direction>0 ? lo : hi;
+        for (int lv=start; lv!=end; lv-=direction) {
+            Grid pending;
+            for (int a = 0; a < int(cells.size()); ++a) if (heights[a] == lv) pending.push_back(a);
+            while (!pending.empty()) {
+                int a=pending.back();
+                pending.pop_back();
+                for (int b : links[a]) if (direction*(lv-heights[b])>0) {
+                    heights[b] = lv;
+                    pending.push_back(b);
                 }
             }
-        };
-        Grid base;
-        for (const auto& c : cells) base.push_back(c.level);
-        order(base,above,1);
+        }
+    }
+
+    int terraces() {
+        const int lo=integer("minLevel"), hi=integer("maxLevel");
+        const auto above=contactsAbove();
+        const Grid base=wrappedLevels.empty() ? straightLevels(above) : wrappedLevels;
+        std::vector<Grid> below(cells.size());
+        for (int a=0; a<int(cells.size()); ++a)
+            for (int b : above[a]) below[b].push_back(a);
         Grid best = base;
         const double frequency = p("cellGroupFrequency");
         const int count = groupCount(base);
         const int target = std::clamp(int(std::round(count*frequency)),std::min(2,count),int(cells.size()));
-        std::vector<Grid> below;
-        if (target>count) {
-            below.resize(cells.size());
-            for (int a=0; a<int(cells.size()); ++a)
-                for (int b : above[a]) below[b].push_back(a);
-        }
         int achieved = count;
         const int trials = target==count ? 0 : (target<count ? (1<<(hi-lo)) : 16);
+        Grid contacts;
+        if (target>count && !wrappedLevels.empty() && !hasWrap) {
+            for (int i=w; i<n; ++i)
+                if (owner[i]!=owner[i-w]) contacts.push_back(i);
+        }
+        auto meanBreakY = [&](const Grid& levels) {
+            int sum=0, steps=0;
+            for (int i : contacts) if (levels[owner[i]]!=levels[owner[i-w]]) {
+                sum+=i/w;
+                ++steps;
+            }
+            return steps ? double(sum)/steps : .5*h;
+        };
+        const double center=meanBreakY(base);
         int bestChange = 0;
         // Compare only ordered layouts: enforcing north-high can reconnect split groups.
         for (int trial=0; trial<trials; ++trial) {
@@ -260,11 +435,14 @@ struct Canyon {
                 for (int i=0; i<int(cells.size()); ++i)
                     candidate[i] = (candidate[i]+lower[i]+roundUp)/2;
             }
-            const int groups = groupCount(candidate);
+            const int groups = groupCount(candidate,hasWrap);
             if (groups<std::min(2,count)) continue;
-            int change = 0;
+            // Before bands reach the sides, keep refinement from relocating
+            // the entire slope by more than a typical terrace half-width.
+            if (!contacts.empty() && std::abs(meanBreakY(candidate)-center)>.5*h/(hi-lo+1)) continue;
+            int change=0;
             for (int i=0; i<int(cells.size()); ++i)
-                change += cells[i].area*std::abs(candidate[i]-base[i]);
+                change+=cells[i].area*std::abs(candidate[i]-base[i]);
             if (std::make_pair(std::abs(groups-target),change) <
                 std::make_pair(std::abs(achieved-target),bestChange)) {
                 best = std::move(candidate);
